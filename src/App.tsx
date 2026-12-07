@@ -1,697 +1,630 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  Activity,
+  AlertTriangle,
   CheckCircle2,
-  Columns2,
   Download,
-  FileJson,
-  FolderOpen,
-  Maximize2,
+  FileCheck2,
+  Layers,
   Play,
-  Scan,
-  Trash2,
+  SlidersHorizontal,
   Upload,
+  XCircle,
 } from "lucide-react";
-import { DentalViewport, type ViewMode } from "@/components/DentalViewport";
-import { LayerGallery } from "@/components/LayerGallery";
-import { Badge } from "@/components/ui/badge";
-import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Alert, Progress, Separator } from "@/components/ui/feedback";
-import { Slider } from "@/components/ui/slider";
 import {
-  base64ToUint8,
-  buildClientExportZip,
-  decodeImageToGrayscale,
-  decodeMaskPng,
-  triggerDownload,
-} from "@/lib/image-io";
-import {
-  SUPPORTED_EXTENSIONS,
-  type CaseMetadata,
-  type ClassMetric,
-  type ForegroundClassId,
-} from "@/lib/segmentation";
-import { cn } from "@/lib/utils";
+  CLASS_NAMES,
+  HEX_COLORS,
+  VALID_CLASSES,
+  auditSlice,
+  decodeBlobToGrayscale,
+  type SliceAuditRecord,
+} from "./lib/auditor";
+import { FourPanelCollage } from "./components/FourPanelCollage";
 
-interface QueueItem {
-  id: string;
-  fileName: string;
-  caseId: string;
-  width: number;
-  height: number;
-  rawGray: Uint8Array;
-  rawGrayB64: string;
-  presetMask?: Uint8Array;
-  status: "Pending" | "Processing" | "Completed" | "Error";
-  errorMsg?: string;
-  result?: {
-    predMask: Uint8Array;
-    predMaskB64: string;
-    metrics: Record<string, ClassMetric>;
-    metadata: CaseMetadata;
-    inferenceTime: number;
-  };
-}
-
-interface HealthInfo {
-  ok: boolean;
-  runtime: string;
-  device_mode: string;
-  inference_api_configured: boolean;
-  inference_bridge_reachable: boolean;
-}
-
-const SAMPLE_CASES = [
-  { id: "dental_016_0000", label: "Sample: dental_016" },
-  { id: "dental_004_0000", label: "Sample: dental_004" },
-] as const;
+const SAMPLE_IDS = Array.from({ length: 30 }, (_, idx) =>
+  String(idx + 1).padStart(3, "0")
+);
 
 export function App() {
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  const [queue, setQueue] = useState<QueueItem[]>([]);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [viewMode, setViewMode] = useState<ViewMode>("overlay");
-  const [alphaPercent, setAlphaPercent] = useState<number>(55);
-  const [sideBySide, setSideBySide] = useState<boolean>(false);
-  const [zoomPercent, setZoomPercent] = useState<number>(100);
-  const [fitSignal, setFitSignal] = useState<number>(0);
-  const [actualSizeSignal, setActualSizeSignal] = useState<number>(0);
-
-  const [isRunning, setIsRunning] = useState<boolean>(false);
+  const [records, setRecords] = useState<SliceAuditRecord[]>([]);
+  const [selectedFilename, setSelectedFilename] = useState<string>("001.png");
+  const [isAuditing, setIsAuditing] = useState<boolean>(true);
   const [progress, setProgress] = useState<number>(0);
-  const [statusText, setStatusText] = useState<string>("Ready. Select dental slices to begin.");
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
-  const [isDragging, setIsDragging] = useState<boolean>(false);
-  const [health, setHealth] = useState<HealthInfo | null>(null);
-  const [isExporting, setIsExporting] = useState<boolean>(false);
+  const [alphaPct, setAlphaPct] = useState<number>(40);
+  const [coronalThreshold, setCoronalThreshold] = useState<number>(0.65);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const selectedItem = queue.find((item) => item.id === selectedId) ?? null;
+  const runBundledDatasetAudit = useCallback(
+    async (threshold: number) => {
+      setIsAuditing(true);
+      setErrorMsg(null);
+      setProgress(0);
+
+      const results: SliceAuditRecord[] = [];
+      try {
+        for (let i = 0; i < SAMPLE_IDS.length; i++) {
+          const id = SAMPLE_IDS[i];
+          const filename = `${id}.png`;
+          const [rawRes, maskRes] = await Promise.all([
+            fetch(`/dataset/cropped/${filename}`),
+            fetch(`/dataset/masks_multiclass/${filename}`),
+          ]);
+
+          if (!rawRes.ok || !maskRes.ok) {
+            throw new Error(`Failed to fetch dataset slice ${filename}`);
+          }
+
+          const [rawBlob, maskBlob] = await Promise.all([
+            rawRes.blob(),
+            maskRes.blob(),
+          ]);
+
+          const [rawDecoded, maskDecoded] = await Promise.all([
+            decodeBlobToGrayscale(rawBlob),
+            decodeBlobToGrayscale(maskBlob),
+          ]);
+
+          const record = auditSlice({
+            filename,
+            maskArray: maskDecoded.data,
+            width: maskDecoded.width,
+            height: maskDecoded.height,
+            rawGray: rawDecoded.data,
+            rawWidth: rawDecoded.width,
+            rawHeight: rawDecoded.height,
+            coronalRatioThreshold: threshold,
+            foramenTolerance: 0,
+          });
+
+          results.push(record);
+          setProgress(Math.round(((i + 1) / SAMPLE_IDS.length) * 100));
+        }
+
+        setRecords(results);
+        if (results.length > 0) {
+          setSelectedFilename((prev) =>
+            results.some((r) => r.filename === prev) ? prev : results[0].filename
+          );
+        }
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error ? err.message : "Failed to run dataset audit."
+        );
+      } finally {
+        setIsAuditing(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
-    fetch("/api/health")
-      .then((r) => (r.ok ? r.json() : null))
-      .then((data: HealthInfo | null) => {
-        if (data) setHealth(data);
-      })
-      .catch(() => {
-        setHealth(null);
+    void runBundledDatasetAudit(coronalThreshold);
+  }, [runBundledDatasetAudit, coronalThreshold]);
+
+  const handleCustomUpload = async (
+    rawFile: File | null,
+    maskFile: File | null
+  ) => {
+    if (!maskFile) return;
+    setErrorMsg(null);
+    try {
+      const maskDecoded = await decodeBlobToGrayscale(maskFile);
+      const rawDecoded = rawFile ? await decodeBlobToGrayscale(rawFile) : null;
+
+      const record = auditSlice({
+        filename: maskFile.name,
+        maskArray: maskDecoded.data,
+        width: maskDecoded.width,
+        height: maskDecoded.height,
+        rawGray: rawDecoded ? rawDecoded.data : null,
+        rawWidth: rawDecoded ? rawDecoded.width : null,
+        rawHeight: rawDecoded ? rawDecoded.height : null,
+        coronalRatioThreshold: coronalThreshold,
+        foramenTolerance: 0,
       });
-  }, []);
 
-  const addFilesToQueue = useCallback(async (files: FileList | File[]) => {
-    setErrorBanner(null);
-    const list = Array.from(files);
-    const added: QueueItem[] = [];
-
-    for (const file of list) {
-      const extMatch = file.name.toLowerCase().match(/\.[^.]+$/);
-      const ext = extMatch ? extMatch[0] : "";
-      if (!SUPPORTED_EXTENSIONS.has(ext)) {
-        continue;
-      }
-
-      const decoded = await decodeImageToGrayscale(file);
-      const caseId = file.name.replace(/\.[^.]+$/, "");
-      added.push({
-        id: `${file.name}__${file.size}__${file.lastModified}`,
-        fileName: file.name,
-        caseId,
-        width: decoded.width,
-        height: decoded.height,
-        rawGray: decoded.rawGray,
-        rawGrayB64: decoded.rawGrayB64,
-        status: "Pending",
-      });
+      setRecords((prev) => [
+        record,
+        ...prev.filter((r) => r.filename !== record.filename),
+      ]);
+      setSelectedFilename(record.filename);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : "Failed to decode uploaded PNG."
+      );
     }
+  };
 
-    if (added.length === 0) {
-      setErrorBanner("No supported dental slice files found (.png, .jpg, .jpeg, .tif, .tiff, .bmp).");
-      return;
-    }
+  const summary = useMemo(() => {
+    const total = records.length;
+    const passed = records.filter((r) => r.verdict === "PASS").length;
+    const warned = records.filter((r) => r.verdict === "WARN").length;
+    const failed = records.filter((r) => r.verdict === "FAIL").length;
 
-    setQueue((prev) => {
-      const existingIds = new Set(prev.map((p) => p.id));
-      const uniqueNew = added.filter((a) => !existingIds.has(a.id));
-      const next = [...prev, ...uniqueNew];
-      setStatusText(`${next.length} slice(s) in queue. Ready to segment.`);
-      return next;
+    const totalPixels = records.reduce(
+      (acc, r) => acc + r.frequency.totalPixels,
+      0
+    );
+    const classBreakdown = VALID_CLASSES.map((cid) => {
+      const px = records.reduce(
+        (acc, r) => acc + (r.frequency.classPixelCounts[cid] ?? 0),
+        0
+      );
+      const slicesPresent = records.filter(
+        (r) => (r.frequency.classPixelCounts[cid] ?? 0) > 0
+      ).length;
+      return {
+        cid,
+        name: CLASS_NAMES[cid],
+        hex: HEX_COLORS[cid],
+        pixels: px,
+        pct: totalPixels > 0 ? ((px / totalPixels) * 100).toFixed(2) : "0.00",
+        slicesPresent,
+      };
     });
 
-    if (added[0]) {
-      setSelectedId((prev) => prev ?? added[0].id);
-      setFitSignal((s) => s + 1);
-    }
-  }, []);
+    const readiness =
+      total === 0
+        ? "PENDING"
+        : failed === 0 && warned === 0
+          ? "READY FOR nnU-Net TRAINING"
+          : failed === 0
+            ? "CONDITIONALLY READY (WARNINGS PRESENT)"
+            : "BLOCKED: TOPOLOGY / ENCODING ERRORS DETECTED";
 
-  const loadSampleCase = async (sampleId: string) => {
-    setErrorBanner(null);
-    setStatusText(`Loading sample ${sampleId}...`);
-    try {
-      const [rawRes, maskRes] = await Promise.all([
-        fetch(`/samples/${sampleId}/00_raw_slice.png`),
-        fetch(`/samples/${sampleId}/prediction_raw_mask.png`),
-      ]);
-      if (!rawRes.ok || !maskRes.ok) {
-        throw new Error(`Sample ${sampleId} assets unavailable.`);
-      }
-      const [rawBlob, maskBlob] = await Promise.all([rawRes.blob(), maskRes.blob()]);
-      const [decodedRaw, decodedMask] = await Promise.all([
-        decodeImageToGrayscale(rawBlob),
-        decodeMaskPng(maskBlob),
-      ]);
+    return { total, passed, warned, failed, classBreakdown, readiness };
+  }, [records]);
 
-      const newItem: QueueItem = {
-        id: `sample__${sampleId}`,
-        fileName: `${sampleId}.png`,
-        caseId: sampleId,
-        width: decodedRaw.width,
-        height: decodedRaw.height,
-        rawGray: decodedRaw.rawGray,
-        rawGrayB64: decodedRaw.rawGrayB64,
-        presetMask: decodedMask.mask,
-        status: "Pending",
-      };
+  const selectedRecord = useMemo(
+    () => records.find((r) => r.filename === selectedFilename) ?? records[0] ?? null,
+    [records, selectedFilename]
+  );
 
-      setQueue((prev) => {
-        const filtered = prev.filter((item) => item.id !== newItem.id);
-        return [...filtered, newItem];
-      });
-      setSelectedId(newItem.id);
-      setFitSignal((s) => s + 1);
-      setStatusText(`Sample ${sampleId} queued. Click Run Multi-Class Segmentation.`);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Failed to load sample case.");
-    }
-  };
+  const handleExportReport = () => {
+    const payload = {
+      audit_metadata: {
+        timestamp_utc: new Date().toISOString(),
+        tool_version: "1.0.0-nnUNet-MedicalImagingAuditor-Web",
+        total_slices: summary.total,
+        passed_slices: summary.passed,
+        warning_slices: summary.warned,
+        failed_slices: summary.failed,
+        dataset_readiness: summary.readiness,
+      },
+      class_taxonomy: CLASS_NAMES,
+      class_frequency_breakdown: summary.classBreakdown,
+      slice_audit_matrix: records.map((r) => ({
+        filename: r.filename,
+        verdict: r.verdict,
+        shape: [r.height, r.width],
+        dim_aligned: r.dimAligned,
+        unique_values: r.frequency.uniqueValues,
+        class_pixel_counts: r.frequency.classPixelCounts,
+        class_volume_pct: r.frequency.classVolumePct,
+        pulp_containment_passed: r.pulpContainment.containmentPassed,
+        enamel_coronal_passed: r.enamelBoundary.enamelPassed,
+        pulp_fragmentation_passed: r.pulpFragmentation.fragmentationPassed,
+        passed_checks: r.passedChecks,
+        failed_invariants: r.failedInvariants,
+        anomalies: r.anomalies,
+      })),
+    };
 
-  const handleClearQueue = () => {
-    setQueue([]);
-    setSelectedId(null);
-    setProgress(0);
-    setStatusText("Queue cleared.");
-    setErrorBanner(null);
-  };
-
-  const handleRunSegmentation = async () => {
-    if (queue.length === 0) {
-      setErrorBanner("No slices queued. Please select or drop at least one dental CBCT image to segment.");
-      return;
-    }
-
-    setErrorBanner(null);
-    setIsRunning(true);
-    setProgress(5);
-    const batchT0 = performance.now();
-    let processedCount = 0;
-
-    for (let i = 0; i < queue.length; i++) {
-      const item = queue[i];
-      const pctBase = Math.round((i / queue.length) * 80) + 10;
-      setProgress(pctBase);
-      setStatusText(`Processing (${i + 1}/${queue.length}): ${item.fileName}...`);
-
-      setQueue((prev) =>
-        prev.map((q) => (q.id === item.id ? { ...q, status: "Processing", errorMsg: undefined } : q))
-      );
-
-      try {
-        let predMaskB64: string | undefined;
-        if (item.presetMask) {
-          let bin = "";
-          const chunk = 0x8000;
-          for (let k = 0; k < item.presetMask.length; k += chunk) {
-            bin += String.fromCharCode(...item.presetMask.subarray(k, k + chunk));
-          }
-          predMaskB64 = btoa(bin);
-        }
-
-        const res = await fetch("/api/segment", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            case_id: item.caseId,
-            filename: item.fileName,
-            width: item.width,
-            height: item.height,
-            raw_gray_b64: item.rawGrayB64,
-            pred_mask_b64: predMaskB64,
-          }),
-        });
-
-        const payload = await res.json();
-        if (!res.ok) {
-          throw new Error(payload?.message || payload?.error || `HTTP ${res.status}`);
-        }
-
-        const predMask = base64ToUint8(payload.pred_mask_b64);
-        const resultObj = {
-          predMask,
-          predMaskB64: payload.pred_mask_b64 as string,
-          metrics: payload.metrics as Record<string, ClassMetric>,
-          metadata: payload.metadata as CaseMetadata,
-          inferenceTime: payload.inference_time_seconds as number,
-        };
-
-        setQueue((prev) =>
-          prev.map((q) =>
-            q.id === item.id ? { ...q, status: "Completed", result: resultObj } : q
-          )
-        );
-        setSelectedId(item.id);
-        setFitSignal((s) => s + 1);
-        processedCount++;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : "Inference failed.";
-        setQueue((prev) =>
-          prev.map((q) =>
-            q.id === item.id ? { ...q, status: "Error", errorMsg: msg } : q
-          )
-        );
-        setErrorBanner(msg);
-        setStatusText(`Inference error on ${item.fileName}`);
-      }
-    }
-
-    const elapsedSec = ((performance.now() - batchT0) / 1000).toFixed(2);
-    setProgress(100);
-    setStatusText(`✓ Successfully processed ${processedCount} slice(s) in ${elapsedSec} seconds.`);
-    setIsRunning(false);
-  };
-
-  const handleExportMetadata = () => {
-    if (!selectedItem?.result) return;
-    const blob = new Blob([JSON.stringify(selectedItem.result.metadata, null, 2)], {
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: "application/json",
     });
-    triggerDownload(blob, `${selectedItem.caseId}_metadata.json`);
-  };
-
-  const handleExportZip = async () => {
-    if (!selectedItem?.result) return;
-    setIsExporting(true);
-    try {
-      const res = await fetch("/api/export-zip", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          case_id: selectedItem.caseId,
-          filename: selectedItem.fileName,
-          width: selectedItem.width,
-          height: selectedItem.height,
-          raw_gray_b64: selectedItem.rawGrayB64,
-          pred_mask_b64: selectedItem.result.predMaskB64,
-          inference_time_seconds: selectedItem.result.inferenceTime,
-          alpha: alphaPercent / 100,
-          timestamp: selectedItem.result.metadata.timestamp,
-        }),
-      });
-      if (res.ok) {
-        const blob = await res.blob();
-        triggerDownload(blob, `${selectedItem.caseId}_segmentation_assets.zip`);
-      } else {
-        throw new Error("Server zip failed");
-      }
-    } catch {
-      const blob = await buildClientExportZip({
-        caseId: selectedItem.caseId,
-        width: selectedItem.width,
-        height: selectedItem.height,
-        rawGray: selectedItem.rawGray,
-        predMask: selectedItem.result.predMask,
-        alpha: alphaPercent / 100,
-        metadata: selectedItem.result.metadata,
-      });
-      triggerDownload(blob, `${selectedItem.caseId}_segmentation_assets.zip`);
-    } finally {
-      setIsExporting(false);
-    }
-  };
-
-  const handleSelectClass = (classId: ForegroundClassId) => {
-    setViewMode(classId);
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "dataset_audit_report.json";
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#0B0E11] text-[#F4F4F5] lg:flex-row">
-      {/* ── LEFT SIDEBAR: CONTROL & BATCH QUEUE PANEL ─────────────────────────── */}
-      <aside className="flex w-full shrink-0 flex-col gap-3 border-b border-[#1F2937] bg-[#0B0E11] p-3 lg:h-full lg:w-[370px] lg:border-r lg:border-b-0">
-        {/* Brand Header */}
-        <Card>
-          <CardHeader className="p-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Scan className="size-4 text-[#22D3EE]" />
-                <CardTitle className="text-sm text-[#00e676] tracking-wide">
-                  CBCT SEGMENTATION WORKSTATION
-                </CardTitle>
-              </div>
-              <Badge variant={health?.inference_bridge_reachable ? "emerald" : "default"}>
-                {health?.inference_bridge_reachable ? "CPU Bridge Live" : "CPU Mode Locked"}
-              </Badge>
+    <div className="min-h-screen bg-[#0B0E11] text-[#F4F4F5]">
+      {/* Header */}
+      <header className="border-b border-[#1F2937] bg-[#12171D]/80 backdrop-blur">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6">
+          <div>
+            <div className="inline-flex items-center gap-2 rounded-full border border-[#1F2937] bg-[#0B0E11] px-3 py-0.5 font-mono text-[11px] text-[#22D3EE]">
+              <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>CONFERENCE PREVIEW · audit_multiclass_masks.py (React Port)</span>
             </div>
-            <p className="text-[11px] text-[#9CA3AF]">
-              nnU-Net v2 Multi-Class Dental CBCT Engine • 6 Anatomical Classes
+            <h1 className="mt-2 text-xl font-bold tracking-tight text-[#F4F4F5] sm:text-2xl">
+              Dental CBCT Multi-Class Mask Quality Auditor
+            </h1>
+            <p className="mt-0.5 text-xs text-[#9CA3AF]">
+              Client-side 6-class topological invariant verifier, volume profiler, and 4-panel diagnostic collage generator.
             </p>
-          </CardHeader>
-        </Card>
-
-        {/* Drag-and-Drop & File Actions */}
-        <div
-          onDragOver={(e) => {
-            e.preventDefault();
-            setIsDragging(true);
-          }}
-          onDragLeave={() => setIsDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            setIsDragging(false);
-            if (e.dataTransfer.files.length > 0) {
-              void addFilesToQueue(e.dataTransfer.files);
-            }
-          }}
-          className={cn(
-            "flex flex-col gap-2 rounded-lg border border-dashed p-3 transition-colors",
-            isDragging
-              ? "border-[#22D3EE] bg-[#22D3EE]/10"
-              : "border-[#1F2937] bg-[#12171D]"
-          )}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept=".png,.jpg,.jpeg,.tif,.tiff,.bmp"
-            className="hidden"
-            onChange={(e) => {
-              if (e.target.files && e.target.files.length > 0) {
-                void addFilesToQueue(e.target.files);
-                e.target.value = "";
-              }
-            }}
-          />
-
-          <div className="flex items-center gap-2">
-            <Button
-              variant="secondary"
-              className="flex-1"
-              disabled={isRunning}
-              onClick={() => fileInputRef.current?.click()}
-            >
-              <FolderOpen data-icon="inline-start" />
-              Select Image(s)
-            </Button>
-            <Button
-              variant="outline"
-              disabled={isRunning || queue.length === 0}
-              onClick={handleClearQueue}
-            >
-              <Trash2 data-icon="inline-start" />
-              Clear
-            </Button>
           </div>
 
-          <div className="flex items-center justify-between gap-2 text-[11px] text-[#9CA3AF]">
-            <span className="flex items-center gap-1">
-              <Upload className="size-3 text-[#22D3EE]" />
-              Drop PNG, JPG, TIFF, BMP
-            </span>
-            <div className="flex items-center gap-1">
-              {SAMPLE_CASES.map((sc) => (
-                <button
-                  key={sc.id}
-                  type="button"
-                  disabled={isRunning}
-                  onClick={() => void loadSampleCase(sc.id)}
-                  className="rounded border border-[#1F2937] bg-[#171E26] px-1.5 py-0.5 text-[10px] font-medium text-[#22D3EE] hover:border-[#22D3EE]/50 cursor-pointer"
-                >
-                  {sc.label}
-                </button>
-              ))}
-            </div>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => void runBundledDatasetAudit(coronalThreshold)}
+              disabled={isAuditing}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#38BDF8] bg-[#38BDF8] px-3.5 py-2 text-xs font-semibold text-[#0B0E11] transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>
+                {isAuditing
+                  ? `Auditing (${progress}%)...`
+                  : "Re-Run 30-Slice Audit"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleExportReport}
+              disabled={records.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1F2937] bg-[#12171D] px-3.5 py-2 text-xs font-medium text-[#F4F4F5] transition-colors hover:border-[#22D3EE] hover:text-[#22D3EE] disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Export JSON Report</span>
+            </button>
           </div>
         </div>
+      </header>
 
-        {/* Primary CTA */}
-        <Button
-          variant="emerald"
-          size="lg"
-          disabled={isRunning || queue.length === 0}
-          onClick={() => void handleRunSegmentation()}
-          className="w-full"
-        >
-          <Play data-icon="inline-start" />
-          {isRunning ? "Segmenting..." : "Run Multi-Class Segmentation"}
-        </Button>
-
-        {errorBanner && (
-          <Alert variant="error" title="Pipeline Notice">
-            {errorBanner}
-          </Alert>
+      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
+        {errorMsg && (
+          <div className="rounded-lg border border-[#FF3C3C]/50 bg-[#FF3C3C]/10 px-4 py-3 font-mono text-xs text-[#FF9999]">
+            {errorMsg}
+          </div>
         )}
 
-        {/* Batch File Queue Table */}
-        <div className="flex min-h-0 flex-1 flex-col gap-1.5">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-bold tracking-wider text-[#9CA3AF] uppercase">
-              Batch File Queue ({queue.length})
+        {/* Top KPI Bar */}
+        <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+          <div className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4">
+            <p className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">
+              Total Slices Audited
+            </p>
+            <p className="mt-1.5 font-mono text-2xl font-bold text-[#F4F4F5]">
+              {summary.total}
+            </p>
+          </div>
+          <div className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4">
+            <p className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">
+              Passed Slices
+            </p>
+            <p className="mt-1.5 font-mono text-2xl font-bold text-[#00E673]">
+              {summary.passed}
+            </p>
+          </div>
+          <div className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4">
+            <p className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">
+              Warnings / Failed
+            </p>
+            <p className="mt-1.5 font-mono text-2xl font-bold text-[#FFCD56]">
+              {summary.warned}{" "}
+              <span className="text-sm text-[#9CA3AF]">/</span>{" "}
+              <span className="text-[#FF3C3C]">{summary.failed}</span>
+            </p>
+          </div>
+          <div className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 lg:col-span-2">
+            <p className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">
+              Dataset Readiness Verdict
+            </p>
+            <p className="mt-1.5 flex items-center gap-2 font-mono text-sm font-semibold text-[#22D3EE]">
+              <FileCheck2 className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{summary.readiness}</span>
+            </p>
+          </div>
+        </section>
+
+        {/* 6-Class Taxonomy & Volumetric Breakdown */}
+        <section className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Layers className="h-4 w-4 text-[#22D3EE]" aria-hidden="true" />
+              <h2 className="text-sm font-semibold text-[#F4F4F5]">
+                6-Class Anatomical Frequency &amp; Integrity Profile
+              </h2>
+            </div>
+            <span className="font-mono text-[11px] text-[#9CA3AF]">
+              Discrete uint8 labels (0..5)
             </span>
           </div>
 
-          <div className="flex-1 overflow-auto rounded-lg border border-[#1F2937] bg-[#12171D]">
-            <table className="w-full border-collapse text-left text-[11px]">
-              <thead className="sticky top-0 bg-[#0B0E11] text-[10px] font-bold text-[#9CA3AF] uppercase border-b border-[#1F2937]">
-                <tr>
-                  <th className="px-2.5 py-2">File Name</th>
-                  <th className="px-2 py-2 text-center">Dimensions</th>
-                  <th className="px-2.5 py-2 text-center">Status</th>
+          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+            {summary.classBreakdown.map((cls) => (
+              <div
+                key={cls.cid}
+                className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3"
+              >
+                <div className="flex items-center justify-between">
+                  <span
+                    className="h-2.5 w-2.5 rounded-full border border-white/20"
+                    style={{ backgroundColor: cls.hex }}
+                  />
+                  <span className="font-mono text-[10px] text-[#9CA3AF]">
+                    Class {cls.cid}
+                  </span>
+                </div>
+                <p className="mt-1.5 text-xs font-semibold text-[#F4F4F5]">
+                  {cls.name}
+                </p>
+                <p className="mt-0.5 font-mono text-xs text-[#22D3EE]">
+                  {cls.pct}%
+                </p>
+                <p className="font-mono text-[10px] text-[#9CA3AF]">
+                  {cls.pixels.toLocaleString()} px · {cls.slicesPresent}/{summary.total}
+                </p>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Interactive 4-Panel Diagnostic Collage */}
+        {selectedRecord && (
+          <section className="space-y-4 rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
+            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1F2937] pb-4">
+              <div>
+                <div className="flex items-center gap-2.5">
+                  <h2 className="text-base font-semibold text-[#F4F4F5]">
+                    Slice Audit: {selectedRecord.filename}
+                  </h2>
+                  <VerdictBadge verdict={selectedRecord.verdict} />
+                </div>
+                <p className="mt-1 font-mono text-xs text-[#9CA3AF]">
+                  Resolution: {selectedRecord.width}x{selectedRecord.height} ·
+                  Classes: [{selectedRecord.frequency.uniqueValues.join(", ")}]
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-4">
+                <div className="flex items-center gap-2">
+                  <SlidersHorizontal
+                    className="h-3.5 w-3.5 text-[#9CA3AF]"
+                    aria-hidden="true"
+                  />
+                  <label
+                    htmlFor="alpha-slider"
+                    className="font-mono text-xs text-[#9CA3AF]"
+                  >
+                    Overlay: {alphaPct}%
+                  </label>
+                  <input
+                    id="alpha-slider"
+                    type="range"
+                    min={10}
+                    max={90}
+                    value={alphaPct}
+                    onChange={(e) => setAlphaPct(Number(e.target.value))}
+                    className="h-1.5 w-24 cursor-pointer accent-[#22D3EE]"
+                  />
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <label
+                    htmlFor="coronal-slider"
+                    className="font-mono text-xs text-[#9CA3AF]"
+                  >
+                    Coronal Ratio: {coronalThreshold.toFixed(2)}
+                  </label>
+                  <input
+                    id="coronal-slider"
+                    type="range"
+                    min={0.5}
+                    max={0.85}
+                    step={0.05}
+                    value={coronalThreshold}
+                    onChange={(e) =>
+                      setCoronalThreshold(Number(e.target.value))
+                    }
+                    className="h-1.5 w-24 cursor-pointer accent-[#22D3EE]"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <FourPanelCollage record={selectedRecord} alphaPct={alphaPct} />
+
+            {/* Invariant Details for Selected Slice */}
+            <div className="grid gap-3 pt-1 lg:grid-cols-2">
+              <div className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3.5">
+                <p className="mb-2 font-mono text-[11px] font-semibold text-[#00E673]">
+                  PASSED CHECKS ({selectedRecord.passedChecks.length})
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {selectedRecord.passedChecks.map((chk) => (
+                    <span
+                      key={chk}
+                      className="rounded border border-[#00E673]/30 bg-[#00E673]/10 px-2 py-0.5 font-mono text-[10px] text-[#00E673]"
+                    >
+                      {chk}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3.5">
+                <p className="mb-2 font-mono text-[11px] font-semibold text-[#9CA3AF]">
+                  ANOMALIES &amp; INVARIANT DIAGNOSTICS
+                </p>
+                {selectedRecord.anomalies.length === 0 ? (
+                  <p className="font-mono text-xs text-[#00E673]">
+                    0 topological or encoding anomalies detected.
+                  </p>
+                ) : (
+                  <ul className="space-y-1 font-mono text-xs text-[#FF9999]">
+                    {selectedRecord.anomalies.map((anom) => (
+                      <li key={anom}>• {anom}</li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
+
+        {/* Custom Upload Tester for Conference Visitors */}
+        <CustomUploadBar onUpload={handleCustomUpload} />
+
+        {/* Slice Audit Matrix Table */}
+        <section className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-[#F4F4F5]">
+              Slice Audit Matrix ({records.length} Slices)
+            </h2>
+            <span className="font-mono text-[11px] text-[#9CA3AF]">
+              Click any row to inspect its 4-panel collage
+            </span>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left font-mono text-xs">
+              <thead>
+                <tr className="border-b border-[#1F2937] text-[11px] text-[#9CA3AF]">
+                  <th className="py-2 pr-4">Slice</th>
+                  <th className="py-2 pr-4">Verdict</th>
+                  <th className="py-2 pr-4">Dims</th>
+                  <th className="py-2 pr-4">Pulp Containment</th>
+                  <th className="py-2 pr-4">Enamel Boundary</th>
+                  <th className="py-2 pr-4">Single Lumen</th>
+                  <th className="py-2">Classes</th>
                 </tr>
               </thead>
-              <tbody>
-                {queue.length === 0 ? (
-                  <tr>
-                    <td colSpan={3} className="px-3 py-8 text-center text-[#5C5852]">
-                      No slices queued
-                    </td>
-                  </tr>
-                ) : (
-                  queue.map((item) => {
-                    const isSel = item.id === selectedId;
-                    return (
-                      <tr
-                        key={item.id}
-                        onClick={() => {
-                          setSelectedId(item.id);
-                          setFitSignal((s) => s + 1);
-                        }}
-                        className={cn(
-                          "border-b border-[#1F2937]/60 cursor-pointer transition-colors",
-                          isSel ? "bg-[#22D3EE]/12" : "hover:bg-[#171E26]"
-                        )}
-                      >
-                        <td className="max-w-[155px] truncate px-2.5 py-2 font-medium text-[#F4F4F5]">
-                          {item.fileName}
-                        </td>
-                        <td className="font-mono-tech px-2 py-2 text-center text-[#9CA3AF]">
-                          {item.width}×{item.height}
-                        </td>
-                        <td className="px-2.5 py-2 text-center font-semibold">
-                          <span
-                            className={cn(
-                              item.status === "Completed" && "text-[#00e676]",
-                              item.status === "Pending" && "text-[#ffd740]",
-                              item.status === "Processing" && "text-[#22D3EE]",
-                              item.status === "Error" && "text-[#FF1744]"
-                            )}
-                          >
-                            {item.status}
+              <tbody className="divide-y divide-[#1F2937]/60">
+                {records.map((r) => {
+                  const isSelected = r.filename === selectedRecord?.filename;
+                  return (
+                    <tr
+                      key={r.filename}
+                      onClick={() => setSelectedFilename(r.filename)}
+                      className={`cursor-pointer transition-colors ${
+                        isSelected
+                          ? "bg-[#22D3EE]/10"
+                          : "hover:bg-[#1F2937]/40"
+                      }`}
+                    >
+                      <td className="py-2 pr-4 font-semibold text-[#F4F4F5]">
+                        {r.filename}
+                      </td>
+                      <td className="py-2 pr-4">
+                        <VerdictBadge verdict={r.verdict} />
+                      </td>
+                      <td className="py-2 pr-4 text-[#9CA3AF]">
+                        {r.width}x{r.height}
+                      </td>
+                      <td className="py-2 pr-4">
+                        {r.pulpContainment.containmentPassed ? (
+                          <span className="text-[#00E673]">PASS</span>
+                        ) : (
+                          <span className="text-[#FF3C3C]">
+                            FAIL ({r.pulpContainment.bgLeakPixelCount} px)
                           </span>
-                        </td>
-                      </tr>
-                    );
-                  })
-                )}
+                        )}
+                      </td>
+                      <td className="py-2 pr-4">
+                        {r.enamelBoundary.enamelPassed ? (
+                          <span className="text-[#00E673]">PASS</span>
+                        ) : (
+                          <span className="text-[#FF3C3C]">FAIL</span>
+                        )}
+                      </td>
+                      <td className="py-2 pr-4">
+                        {r.pulpFragmentation.fragmentationPassed ? (
+                          <span className="text-[#00E673]">PASS (1 CC)</span>
+                        ) : (
+                          <span className="text-[#FF3C3C]">
+                            FAIL ({r.pulpFragmentation.componentCount} CCs)
+                          </span>
+                        )}
+                      </td>
+                      <td className="py-2 text-[#9CA3AF]">
+                        [{r.frequency.uniqueValues.join(", ")}]
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
-        </div>
-
-        {/* Status & Progress Area */}
-        <Card>
-          <CardContent className="flex flex-col gap-2 p-3">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-medium text-[#F4F4F5] leading-snug">
-                {statusText}
-              </span>
-              <span className="font-mono-tech text-[10px] text-[#22D3EE]">{progress}%</span>
-            </div>
-            <Progress value={progress} />
-          </CardContent>
-        </Card>
-
-        {/* Export & Metrics Summary */}
-        <Card>
-          <CardContent className="flex flex-col gap-2 p-3">
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="text-[#9CA3AF]">Case Resolution</span>
-              <span className="font-mono-tech font-semibold text-[#F4F4F5]">
-                {selectedItem ? `${selectedItem.width}×${selectedItem.height} px` : "—"}
-              </span>
-            </div>
-            <div className="flex items-center justify-between text-[11px]">
-              <span className="text-[#9CA3AF]">Inference Time</span>
-              <span className="font-mono-tech font-semibold text-[#00e676]">
-                {selectedItem?.result ? `${selectedItem.result.inferenceTime} s` : "—"}
-              </span>
-            </div>
-            <Separator />
-            <div className="flex items-center gap-2">
-              <Button
-                variant="default"
-                size="sm"
-                className="flex-1"
-                disabled={!selectedItem?.result || isExporting}
-                onClick={() => void handleExportZip()}
-              >
-                <Download data-icon="inline-start" />
-                {isExporting ? "Packing..." : "Export All (ZIP)"}
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                disabled={!selectedItem?.result}
-                onClick={handleExportMetadata}
-              >
-                <FileJson data-icon="inline-start" />
-                JSON
-              </Button>
-            </div>
-          </CardContent>
-        </Card>
-      </aside>
-
-      {/* ── RIGHT PANEL: VIEWPORT & ANATOMICAL LAYER GALLERY ──────────────────── */}
-      <main className="flex min-h-0 flex-1 flex-col gap-2.5 p-3">
-        {/* Top Control Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#1F2937] bg-[#12171D] px-3 py-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-bold text-[#F4F4F5]">View Mode:</span>
-            <div className="flex items-center rounded-lg border border-[#1F2937] bg-[#0B0E11] p-0.5">
-              {(
-                [
-                  { id: "overlay", label: "Merged Overlay" },
-                  { id: "composite", label: "Full Composite" },
-                  { id: "raw", label: "Raw Slice" },
-                ] as const
-              ).map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => setViewMode(m.id)}
-                  className={cn(
-                    "rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer",
-                    viewMode === m.id
-                      ? "bg-[#22D3EE] text-[#0B0E11]"
-                      : "text-[#9CA3AF] hover:text-[#F4F4F5]"
-                  )}
-                >
-                  {m.label}
-                </button>
-              ))}
-            </div>
-
-            <Button
-              variant={sideBySide ? "default" : "outline"}
-              size="sm"
-              onClick={() => {
-                setSideBySide((v) => !v);
-                setFitSignal((s) => s + 1);
-              }}
-            >
-              <Columns2 data-icon="inline-start" />
-              Side-by-Side
-            </Button>
-          </div>
-
-          <div className="flex items-center gap-3">
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] text-[#9CA3AF]">Overlay Alpha:</span>
-              <div className="w-24">
-                <Slider
-                  min={10}
-                  max={95}
-                  step={1}
-                  value={[alphaPercent]}
-                  onValueChange={(vals) => {
-                    if (vals[0] !== undefined) setAlphaPercent(vals[0]);
-                  }}
-                />
-              </div>
-              <span className="font-mono-tech w-9 text-right text-[11px] font-bold text-[#00e676]">
-                {alphaPercent}%
-              </span>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <span className="font-mono-tech text-[11px] text-[#9CA3AF]">
-                {zoomPercent}%
-              </span>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => setFitSignal((s) => s + 1)}
-              >
-                <Maximize2 data-icon="inline-start" />
-                Fit
-              </Button>
-              <Button
-                variant="secondary"
-                size="sm"
-                onClick={() => setActualSizeSignal((s) => s + 1)}
-              >
-                1:1
-              </Button>
-            </div>
-          </div>
-        </div>
-
-        {/* High-Resolution Interactive Viewport */}
-        <DentalViewport
-          width={selectedItem?.width ?? null}
-          height={selectedItem?.height ?? null}
-          rawGray={selectedItem?.rawGray ?? null}
-          predMask={selectedItem?.result?.predMask ?? null}
-          viewMode={viewMode}
-          alphaPercent={alphaPercent}
-          sideBySide={sideBySide}
-          fitSignal={fitSignal}
-          actualSizeSignal={actualSizeSignal}
-          onZoomChange={setZoomPercent}
-        />
-
-        {/* Bottom Anatomical Layer Decomposition Gallery */}
-        <LayerGallery
-          width={selectedItem?.width ?? null}
-          height={selectedItem?.height ?? null}
-          predMask={selectedItem?.result?.predMask ?? null}
-          metrics={selectedItem?.result?.metrics ?? null}
-          viewMode={viewMode}
-          onSelectClass={handleSelectClass}
-        />
-
-        {/* Footer Status Strip */}
-        <div className="flex items-center justify-between px-1 text-[10px] text-[#9CA3AF]">
-          <span className="flex items-center gap-1.5">
-            <CheckCircle2 className="size-3 text-[#00e676]" />
-            100% Raw nnU-Net Integer Mask Parity (0–5) • Zero Synthetic Filtering
-          </span>
-          <span className="font-mono-tech">
-            Runtime: {health?.runtime ?? "bun"} • Palette: #0B0E11 / #22D3EE
-          </span>
-        </div>
+        </section>
       </main>
     </div>
   );
 }
 
-export default App;
+function VerdictBadge({ verdict }: { verdict: "PASS" | "WARN" | "FAIL" }) {
+  if (verdict === "PASS") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full border border-[#00E673]/40 bg-[#00E673]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#00E673]">
+        <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+        PASS
+      </span>
+    );
+  }
+  if (verdict === "WARN") {
+    return (
+      <span className="inline-flex items-center gap-1 rounded-full border border-[#FFCD56]/40 bg-[#FFCD56]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#FFCD56]">
+        <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+        WARN
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 rounded-full border border-[#FF3C3C]/40 bg-[#FF3C3C]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#FF3C3C]">
+      <XCircle className="h-3 w-3" aria-hidden="true" />
+      FAIL
+    </span>
+  );
+}
+
+function CustomUploadBar({
+  onUpload,
+}: {
+  onUpload: (rawFile: File | null, maskFile: File | null) => Promise<void>;
+}) {
+  const [rawFile, setRawFile] = useState<File | null>(null);
+  const [maskFile, setMaskFile] = useState<File | null>(null);
+
+  return (
+    <section className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-sm font-semibold text-[#F4F4F5]">
+            Test Custom Mask &amp; Raw Slice (Client-Side)
+          </h2>
+          <p className="mt-0.5 text-xs text-[#9CA3AF]">
+            Upload any 0–5 uint8 mask PNG (and optional raw grayscale slice) to run the exact same topological audit in your browser.
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 font-mono text-xs">
+          <label className="cursor-pointer rounded-lg border border-[#1F2937] bg-[#0B0E11] px-3 py-1.5 text-[#9CA3AF] hover:border-[#22D3EE] hover:text-[#F4F4F5]">
+            <span>{maskFile ? `Mask: ${maskFile.name}` : "1. Select Mask PNG"}</span>
+            <input
+              type="file"
+              accept="image/png,image/*"
+              className="hidden"
+              onChange={(e) => setMaskFile(e.target.files?.[0] ?? null)}
+            />
+          </label>
+
+          <label className="cursor-pointer rounded-lg border border-[#1F2937] bg-[#0B0E11] px-3 py-1.5 text-[#9CA3AF] hover:border-[#22D3EE] hover:text-[#F4F4F5]">
+            <span>{rawFile ? `Raw: ${rawFile.name}` : "2. Optional Raw PNG"}</span>
+            <input
+              type="file"
+              accept="image/png,image/*"
+              className="hidden"
+              onChange={(e) => setRawFile(e.target.files?.[0] ?? null)}
+            />
+          </label>
+
+          <button
+            type="button"
+            disabled={!maskFile}
+            onClick={() => void onUpload(rawFile, maskFile)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-[#22D3EE] bg-[#22D3EE]/15 px-3.5 py-1.5 font-semibold text-[#22D3EE] transition-colors hover:bg-[#22D3EE]/25 disabled:opacity-40"
+          >
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Audit Uploaded Mask</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+}

@@ -1,44 +1,15 @@
 @import "tailwindcss";
 
-@layer base {
-  :root {
-    --background: #0B0E11;
-    --foreground: #F4F4F5;
-    --card: #12171D;
-    --card-foreground: #F4F4F5;
-    --popover: #12171D;
-    --popover-foreground: #F4F4F5;
-    --primary: #22D3EE;
-    --primary-foreground: #0B0E11;
-    --secondary: #171E26;
-    --secondary-foreground: #F4F4F5;
-    --muted: #171E26;
-    --muted-foreground: #9CA3AF;
-    --accent: #38BDF8;
-    --accent-foreground: #0B0E11;
-    --destructive: #FF1744;
-    --destructive-foreground: #F4F4F5;
-    --border: #1F2937;
-    --input: #1F2937;
-    --ring: #22D3EE;
-    --radius: 0.5rem;
-  }
+@theme {
+  --font-heading: "Space Grotesk", "Inter", system-ui, sans-serif;
+  --font-sans: "Inter", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
 
-  * {
-    border-color: var(--border);
-  }
+body {
+  font-family: var(--font-sans);
+}
 
-  body {
-    background-color: var(--background);
-    color: var(--foreground);
-    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  }
-
-  h1, h2, h3, .font-display {
-    font-family: "Space Grotesk", "Inter", sans-serif;
-  }
-
-  .font-mono-tech {
-    font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
-  }
+h1, h2, h3, h4 {
+  font-family: var(--font-heading);
 }
