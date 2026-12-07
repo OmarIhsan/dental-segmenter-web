@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   Activity,
   AlertTriangle,
   CheckCircle2,
   Download,
   FileCheck2,
+  FolderOpen,
   Layers,
   Play,
   SlidersHorizontal,
-  Upload,
+  Trash2,
   XCircle,
 } from "lucide-react";
 import {
@@ -21,118 +22,115 @@ import {
 } from "./lib/auditor";
 import { FourPanelCollage } from "./components/FourPanelCollage";
 
-const SAMPLE_IDS = Array.from({ length: 30 }, (_, idx) =>
-  String(idx + 1).padStart(3, "0")
-);
+const SUPPORTED_EXT_RE = /\.(png|tif|tiff|jpg|jpeg|bmp)$/i;
+
+function getStem(filename: string): string {
+  const dot = filename.lastIndexOf(".");
+  return dot >= 0 ? filename.slice(0, dot).toLowerCase() : filename.toLowerCase();
+}
+
+function findCorrespondingImage(
+  maskFilename: string,
+  rawFiles: File[]
+): File | null {
+  if (rawFiles.length === 0) return null;
+  const exact = rawFiles.find(
+    (f) => f.name.toLowerCase() === maskFilename.toLowerCase()
+  );
+  if (exact) return exact;
+
+  const maskStem = getStem(maskFilename);
+  return rawFiles.find((f) => getStem(f.name) === maskStem) ?? null;
+}
 
 export function App() {
+  const [maskFiles, setMaskFiles] = useState<File[]>([]);
+  const [rawFiles, setRawFiles] = useState<File[]>([]);
   const [records, setRecords] = useState<SliceAuditRecord[]>([]);
-  const [selectedFilename, setSelectedFilename] = useState<string>("001.png");
-  const [isAuditing, setIsAuditing] = useState<boolean>(true);
+  const [selectedFilename, setSelectedFilename] = useState<string | null>(null);
+  const [isAuditing, setIsAuditing] = useState<boolean>(false);
   const [progress, setProgress] = useState<number>(0);
   const [alphaPct, setAlphaPct] = useState<number>(40);
   const [coronalThreshold, setCoronalThreshold] = useState<number>(0.65);
+  const [foramenTolerance, setForamenTolerance] = useState<number>(0);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const runBundledDatasetAudit = useCallback(
-    async (threshold: number) => {
-      setIsAuditing(true);
-      setErrorMsg(null);
-      setProgress(0);
+  const handleSelectMasks = (fileList: FileList | null) => {
+    if (!fileList) return;
+    const filtered = Array.from(fileList)
+      .filter((f) => SUPPORTED_EXT_RE.test(f.name))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    setMaskFiles(filtered);
+    setErrorMsg(
+      filtered.length === 0
+        ? "No supported image files (.png, .tif, .jpg, .bmp) found in selected masks."
+        : null
+    );
+  };
 
-      const results: SliceAuditRecord[] = [];
-      try {
-        for (let i = 0; i < SAMPLE_IDS.length; i++) {
-          const id = SAMPLE_IDS[i];
-          const filename = `${id}.png`;
-          const [rawRes, maskRes] = await Promise.all([
-            fetch(`/dataset/cropped/${filename}`),
-            fetch(`/dataset/masks_multiclass/${filename}`),
-          ]);
+  const handleSelectRawImages = (fileList: FileList | null) => {
+    if (!fileList) return;
+    const filtered = Array.from(fileList)
+      .filter((f) => SUPPORTED_EXT_RE.test(f.name))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    setRawFiles(filtered);
+  };
 
-          if (!rawRes.ok || !maskRes.ok) {
-            throw new Error(`Failed to fetch dataset slice ${filename}`);
-          }
+  const handleRunAudit = async () => {
+    if (maskFiles.length === 0) {
+      setErrorMsg("Select at least one mask file or masks directory (--masks-dir) first.");
+      return;
+    }
 
-          const [rawBlob, maskBlob] = await Promise.all([
-            rawRes.blob(),
-            maskRes.blob(),
-          ]);
-
-          const [rawDecoded, maskDecoded] = await Promise.all([
-            decodeBlobToGrayscale(rawBlob),
-            decodeBlobToGrayscale(maskBlob),
-          ]);
-
-          const record = auditSlice({
-            filename,
-            maskArray: maskDecoded.data,
-            width: maskDecoded.width,
-            height: maskDecoded.height,
-            rawGray: rawDecoded.data,
-            rawWidth: rawDecoded.width,
-            rawHeight: rawDecoded.height,
-            coronalRatioThreshold: threshold,
-            foramenTolerance: 0,
-          });
-
-          results.push(record);
-          setProgress(Math.round(((i + 1) / SAMPLE_IDS.length) * 100));
-        }
-
-        setRecords(results);
-        if (results.length > 0) {
-          setSelectedFilename((prev) =>
-            results.some((r) => r.filename === prev) ? prev : results[0].filename
-          );
-        }
-      } catch (err) {
-        setErrorMsg(
-          err instanceof Error ? err.message : "Failed to run dataset audit."
-        );
-      } finally {
-        setIsAuditing(false);
-      }
-    },
-    []
-  );
-
-  useEffect(() => {
-    void runBundledDatasetAudit(coronalThreshold);
-  }, [runBundledDatasetAudit, coronalThreshold]);
-
-  const handleCustomUpload = async (
-    rawFile: File | null,
-    maskFile: File | null
-  ) => {
-    if (!maskFile) return;
+    setIsAuditing(true);
     setErrorMsg(null);
+    setProgress(0);
+
+    const results: SliceAuditRecord[] = [];
     try {
-      const maskDecoded = await decodeBlobToGrayscale(maskFile);
-      const rawDecoded = rawFile ? await decodeBlobToGrayscale(rawFile) : null;
+      for (let i = 0; i < maskFiles.length; i++) {
+        const maskFile = maskFiles[i];
+        const rawFile = findCorrespondingImage(maskFile.name, rawFiles);
 
-      const record = auditSlice({
-        filename: maskFile.name,
-        maskArray: maskDecoded.data,
-        width: maskDecoded.width,
-        height: maskDecoded.height,
-        rawGray: rawDecoded ? rawDecoded.data : null,
-        rawWidth: rawDecoded ? rawDecoded.width : null,
-        rawHeight: rawDecoded ? rawDecoded.height : null,
-        coronalRatioThreshold: coronalThreshold,
-        foramenTolerance: 0,
-      });
+        const maskDecoded = await decodeBlobToGrayscale(maskFile);
+        const rawDecoded = rawFile ? await decodeBlobToGrayscale(rawFile) : null;
 
-      setRecords((prev) => [
-        record,
-        ...prev.filter((r) => r.filename !== record.filename),
-      ]);
-      setSelectedFilename(record.filename);
+        const record = auditSlice({
+          filename: maskFile.name,
+          maskArray: maskDecoded.data,
+          width: maskDecoded.width,
+          height: maskDecoded.height,
+          rawGray: rawDecoded ? rawDecoded.data : null,
+          rawWidth: rawDecoded ? rawDecoded.width : null,
+          rawHeight: rawDecoded ? rawDecoded.height : null,
+          coronalRatioThreshold: coronalThreshold,
+          foramenTolerance,
+        });
+
+        results.push(record);
+        setProgress(Math.round(((i + 1) / maskFiles.length) * 100));
+      }
+
+      setRecords(results);
+      if (results.length > 0) {
+        setSelectedFilename(results[0].filename);
+      }
     } catch (err) {
       setErrorMsg(
-        err instanceof Error ? err.message : "Failed to decode uploaded PNG."
+        err instanceof Error ? err.message : "Failed to run dataset audit."
       );
+    } finally {
+      setIsAuditing(false);
     }
+  };
+
+  const handleReset = () => {
+    setMaskFiles([]);
+    setRawFiles([]);
+    setRecords([]);
+    setSelectedFilename(null);
+    setProgress(0);
+    setErrorMsg(null);
   };
 
   const summary = useMemo(() => {
@@ -165,7 +163,7 @@ export function App() {
 
     const readiness =
       total === 0
-        ? "PENDING"
+        ? "AWAITING INPUT (--masks-dir)"
         : failed === 0 && warned === 0
           ? "READY FOR nnU-Net TRAINING"
           : failed === 0
@@ -176,7 +174,8 @@ export function App() {
   }, [records]);
 
   const selectedRecord = useMemo(
-    () => records.find((r) => r.filename === selectedFilename) ?? records[0] ?? null,
+    () =>
+      records.find((r) => r.filename === selectedFilename) ?? records[0] ?? null,
     [records, selectedFilename]
   );
 
@@ -229,28 +228,28 @@ export function App() {
           <div>
             <div className="inline-flex items-center gap-2 rounded-full border border-[#1F2937] bg-[#0B0E11] px-3 py-0.5 font-mono text-[11px] text-[#22D3EE]">
               <Activity className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>CONFERENCE PREVIEW · audit_multiclass_masks.py (React Port)</span>
+              <span>audit_multiclass_masks.py · React Port</span>
             </div>
             <h1 className="mt-2 text-xl font-bold tracking-tight text-[#F4F4F5] sm:text-2xl">
               Dental CBCT Multi-Class Mask Quality Auditor
             </h1>
             <p className="mt-0.5 text-xs text-[#9CA3AF]">
-              Client-side 6-class topological invariant verifier, volume profiler, and 4-panel diagnostic collage generator.
+              Select your masks &amp; raw slice folders to run 6-class topological invariant verification, volume profiling, and 4-panel diagnostic collages in your browser.
             </p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5">
             <button
               type="button"
-              onClick={() => void runBundledDatasetAudit(coronalThreshold)}
-              disabled={isAuditing}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#38BDF8] bg-[#38BDF8] px-3.5 py-2 text-xs font-semibold text-[#0B0E11] transition-opacity hover:opacity-90 disabled:opacity-50"
+              onClick={() => void handleRunAudit()}
+              disabled={isAuditing || maskFiles.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#38BDF8] bg-[#38BDF8] px-3.5 py-2 text-xs font-semibold text-[#0B0E11] transition-opacity hover:opacity-90 disabled:opacity-40"
             >
               <Play className="h-3.5 w-3.5" aria-hidden="true" />
               <span>
                 {isAuditing
                   ? `Auditing (${progress}%)...`
-                  : "Re-Run 30-Slice Audit"}
+                  : `Run Audit (${maskFiles.length} masks)`}
               </span>
             </button>
 
@@ -258,11 +257,22 @@ export function App() {
               type="button"
               onClick={handleExportReport}
               disabled={records.length === 0}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1F2937] bg-[#12171D] px-3.5 py-2 text-xs font-medium text-[#F4F4F5] transition-colors hover:border-[#22D3EE] hover:text-[#22D3EE] disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1F2937] bg-[#12171D] px-3.5 py-2 text-xs font-medium text-[#F4F4F5] transition-colors hover:border-[#22D3EE] hover:text-[#22D3EE] disabled:opacity-40"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Export JSON Report</span>
             </button>
+
+            {(maskFiles.length > 0 || records.length > 0) && (
+              <button
+                type="button"
+                onClick={handleReset}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1F2937] bg-[#12171D] px-3 py-2 text-xs font-medium text-[#9CA3AF] transition-colors hover:border-[#FF3C3C] hover:text-[#FF3C3C]"
+              >
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Clear</span>
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -273,6 +283,128 @@ export function App() {
             {errorMsg}
           </div>
         )}
+
+        {/* Input Directories & Parameters (Mirrors CLI arguments) */}
+        <section className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold text-[#F4F4F5]">
+              1. Dataset Inputs &amp; Auditor Parameters
+            </h2>
+            <span className="font-mono text-[11px] text-[#9CA3AF]">
+              100% client-side · files stay in your browser
+            </span>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
+            {/* --masks-dir */}
+            <div className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3.5">
+              <p className="font-mono text-[10px] text-[#22D3EE]">
+                --masks-dir (Required)
+              </p>
+              <p className="mt-1 text-xs text-[#9CA3AF]">
+                {maskFiles.length > 0
+                  ? `${maskFiles.length} mask file(s) selected`
+                  : "Select masks folder or PNG files"}
+              </p>
+              <div className="mt-2.5 flex flex-wrap gap-2 font-mono text-[11px]">
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-[#1F2937] bg-[#12171D] px-2.5 py-1 text-[#F4F4F5] hover:border-[#22D3EE]">
+                  <FolderOpen className="h-3 w-3 text-[#22D3EE]" aria-hidden="true" />
+                  <span>Folder</span>
+                  <input
+                    type="file"
+                    multiple
+                    {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                    className="hidden"
+                    onChange={(e) => handleSelectMasks(e.target.files)}
+                  />
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-[#1F2937] bg-[#12171D] px-2.5 py-1 text-[#9CA3AF] hover:border-[#22D3EE] hover:text-[#F4F4F5]">
+                  <span>Files</span>
+                  <input
+                    type="file"
+                    multiple
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => handleSelectMasks(e.target.files)}
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* --images-dir */}
+            <div className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3.5">
+              <p className="font-mono text-[10px] text-[#22D3EE]">
+                --images-dir (Optional)
+              </p>
+              <p className="mt-1 text-xs text-[#9CA3AF]">
+                {rawFiles.length > 0
+                  ? `${rawFiles.length} raw image(s) selected`
+                  : "Select raw slices folder or files"}
+              </p>
+              <div className="mt-2.5 flex flex-wrap gap-2 font-mono text-[11px]">
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-[#1F2937] bg-[#12171D] px-2.5 py-1 text-[#F4F4F5] hover:border-[#22D3EE]">
+                  <FolderOpen className="h-3 w-3 text-[#22D3EE]" aria-hidden="true" />
+                  <span>Folder</span>
+                  <input
+                    type="file"
+                    multiple
+                    {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                    className="hidden"
+                    onChange={(e) => handleSelectRawImages(e.target.files)}
+                  />
+                </label>
+                <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-[#1F2937] bg-[#12171D] px-2.5 py-1 text-[#9CA3AF] hover:border-[#22D3EE] hover:text-[#F4F4F5]">
+                  <span>Files</span>
+                  <input
+                    type="file"
+                    multiple
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => handleSelectRawImages(e.target.files)}
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* --coronal-ratio */}
+            <div className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3.5">
+              <p className="font-mono text-[10px] text-[#9CA3AF]">
+                --coronal-ratio
+              </p>
+              <p className="mt-1 font-mono text-sm font-semibold text-[#F4F4F5]">
+                {coronalThreshold.toFixed(2)}
+              </p>
+              <input
+                type="range"
+                min={0.5}
+                max={0.85}
+                step={0.05}
+                value={coronalThreshold}
+                onChange={(e) => setCoronalThreshold(Number(e.target.value))}
+                className="mt-2.5 h-1.5 w-full cursor-pointer accent-[#22D3EE]"
+              />
+            </div>
+
+            {/* --foramen-tolerance */}
+            <div className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3.5">
+              <p className="font-mono text-[10px] text-[#9CA3AF]">
+                --foramen-tolerance (px)
+              </p>
+              <p className="mt-1 font-mono text-sm font-semibold text-[#F4F4F5]">
+                {foramenTolerance} px
+              </p>
+              <input
+                type="range"
+                min={0}
+                max={20}
+                step={1}
+                value={foramenTolerance}
+                onChange={(e) => setForamenTolerance(Number(e.target.value))}
+                className="mt-2.5 h-1.5 w-full cursor-pointer accent-[#22D3EE]"
+              />
+            </div>
+          </div>
+        </section>
 
         {/* Top KPI Bar */}
         <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
@@ -319,7 +451,7 @@ export function App() {
             <div className="flex items-center gap-2">
               <Layers className="h-4 w-4 text-[#22D3EE]" aria-hidden="true" />
               <h2 className="text-sm font-semibold text-[#F4F4F5]">
-                6-Class Anatomical Frequency &amp; Integrity Profile
+                6-Class Anatomical Taxonomy &amp; Frequency Profile
               </h2>
             </div>
             <span className="font-mono text-[11px] text-[#9CA3AF]">
@@ -357,7 +489,7 @@ export function App() {
         </section>
 
         {/* Interactive 4-Panel Diagnostic Collage */}
-        {selectedRecord && (
+        {selectedRecord ? (
           <section className="space-y-4 rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
             <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1F2937] pb-4">
               <div>
@@ -373,49 +505,26 @@ export function App() {
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-4">
-                <div className="flex items-center gap-2">
-                  <SlidersHorizontal
-                    className="h-3.5 w-3.5 text-[#9CA3AF]"
-                    aria-hidden="true"
-                  />
-                  <label
-                    htmlFor="alpha-slider"
-                    className="font-mono text-xs text-[#9CA3AF]"
-                  >
-                    Overlay: {alphaPct}%
-                  </label>
-                  <input
-                    id="alpha-slider"
-                    type="range"
-                    min={10}
-                    max={90}
-                    value={alphaPct}
-                    onChange={(e) => setAlphaPct(Number(e.target.value))}
-                    className="h-1.5 w-24 cursor-pointer accent-[#22D3EE]"
-                  />
-                </div>
-
-                <div className="flex items-center gap-2">
-                  <label
-                    htmlFor="coronal-slider"
-                    className="font-mono text-xs text-[#9CA3AF]"
-                  >
-                    Coronal Ratio: {coronalThreshold.toFixed(2)}
-                  </label>
-                  <input
-                    id="coronal-slider"
-                    type="range"
-                    min={0.5}
-                    max={0.85}
-                    step={0.05}
-                    value={coronalThreshold}
-                    onChange={(e) =>
-                      setCoronalThreshold(Number(e.target.value))
-                    }
-                    className="h-1.5 w-24 cursor-pointer accent-[#22D3EE]"
-                  />
-                </div>
+              <div className="flex items-center gap-2">
+                <SlidersHorizontal
+                  className="h-3.5 w-3.5 text-[#9CA3AF]"
+                  aria-hidden="true"
+                />
+                <label
+                  htmlFor="alpha-slider"
+                  className="font-mono text-xs text-[#9CA3AF]"
+                >
+                  Overlay: {alphaPct}%
+                </label>
+                <input
+                  id="alpha-slider"
+                  type="range"
+                  min={10}
+                  max={90}
+                  value={alphaPct}
+                  onChange={(e) => setAlphaPct(Number(e.target.value))}
+                  className="h-1.5 w-24 cursor-pointer accent-[#22D3EE]"
+                />
               </div>
             </div>
 
@@ -457,92 +566,98 @@ export function App() {
               </div>
             </div>
           </section>
+        ) : (
+          <section className="rounded-lg border border-dashed border-[#1F2937] bg-[#12171D]/50 p-10 text-center">
+            <p className="font-mono text-xs text-[#9CA3AF]">
+              No audit results yet. Select your masks folder/files above and click{" "}
+              <span className="text-[#22D3EE]">Run Audit</span>.
+            </p>
+          </section>
         )}
 
-        {/* Custom Upload Tester for Conference Visitors */}
-        <CustomUploadBar onUpload={handleCustomUpload} />
-
         {/* Slice Audit Matrix Table */}
-        <section className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
-          <div className="mb-3 flex items-center justify-between">
-            <h2 className="text-sm font-semibold text-[#F4F4F5]">
-              Slice Audit Matrix ({records.length} Slices)
-            </h2>
-            <span className="font-mono text-[11px] text-[#9CA3AF]">
-              Click any row to inspect its 4-panel collage
-            </span>
-          </div>
+        {records.length > 0 && (
+          <section className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
+            <div className="mb-3 flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[#F4F4F5]">
+                Slice Audit Matrix ({records.length} Slices)
+              </h2>
+              <span className="font-mono text-[11px] text-[#9CA3AF]">
+                Click any row to inspect its 4-panel collage
+              </span>
+            </div>
 
-          <div className="overflow-x-auto">
-            <table className="w-full text-left font-mono text-xs">
-              <thead>
-                <tr className="border-b border-[#1F2937] text-[11px] text-[#9CA3AF]">
-                  <th className="py-2 pr-4">Slice</th>
-                  <th className="py-2 pr-4">Verdict</th>
-                  <th className="py-2 pr-4">Dims</th>
-                  <th className="py-2 pr-4">Pulp Containment</th>
-                  <th className="py-2 pr-4">Enamel Boundary</th>
-                  <th className="py-2 pr-4">Single Lumen</th>
-                  <th className="py-2">Classes</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#1F2937]/60">
-                {records.map((r) => {
-                  const isSelected = r.filename === selectedRecord?.filename;
-                  return (
-                    <tr
-                      key={r.filename}
-                      onClick={() => setSelectedFilename(r.filename)}
-                      className={`cursor-pointer transition-colors ${
-                        isSelected
-                          ? "bg-[#22D3EE]/10"
-                          : "hover:bg-[#1F2937]/40"
-                      }`}
-                    >
-                      <td className="py-2 pr-4 font-semibold text-[#F4F4F5]">
-                        {r.filename}
-                      </td>
-                      <td className="py-2 pr-4">
-                        <VerdictBadge verdict={r.verdict} />
-                      </td>
-                      <td className="py-2 pr-4 text-[#9CA3AF]">
-                        {r.width}x{r.height}
-                      </td>
-                      <td className="py-2 pr-4">
-                        {r.pulpContainment.containmentPassed ? (
-                          <span className="text-[#00E673]">PASS</span>
-                        ) : (
-                          <span className="text-[#FF3C3C]">
-                            FAIL ({r.pulpContainment.bgLeakPixelCount} px)
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2 pr-4">
-                        {r.enamelBoundary.enamelPassed ? (
-                          <span className="text-[#00E673]">PASS</span>
-                        ) : (
-                          <span className="text-[#FF3C3C]">FAIL</span>
-                        )}
-                      </td>
-                      <td className="py-2 pr-4">
-                        {r.pulpFragmentation.fragmentationPassed ? (
-                          <span className="text-[#00E673]">PASS (1 CC)</span>
-                        ) : (
-                          <span className="text-[#FF3C3C]">
-                            FAIL ({r.pulpFragmentation.componentCount} CCs)
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2 text-[#9CA3AF]">
-                        [{r.frequency.uniqueValues.join(", ")}]
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </section>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left font-mono text-xs">
+                <thead>
+                  <tr className="border-b border-[#1F2937] text-[11px] text-[#9CA3AF]">
+                    <th className="py-2 pr-4">Slice</th>
+                    <th className="py-2 pr-4">Verdict</th>
+                    <th className="py-2 pr-4">Dims</th>
+                    <th className="py-2 pr-4">Pulp Containment</th>
+                    <th className="py-2 pr-4">Enamel Boundary</th>
+                    <th className="py-2 pr-4">Single Lumen</th>
+                    <th className="py-2">Classes</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#1F2937]/60">
+                  {records.map((r) => {
+                    const isSelected = r.filename === selectedRecord?.filename;
+                    return (
+                      <tr
+                        key={r.filename}
+                        onClick={() => setSelectedFilename(r.filename)}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected
+                            ? "bg-[#22D3EE]/10"
+                            : "hover:bg-[#1F2937]/40"
+                        }`}
+                      >
+                        <td className="py-2 pr-4 font-semibold text-[#F4F4F5]">
+                          {r.filename}
+                        </td>
+                        <td className="py-2 pr-4">
+                          <VerdictBadge verdict={r.verdict} />
+                        </td>
+                        <td className="py-2 pr-4 text-[#9CA3AF]">
+                          {r.width}x{r.height}
+                        </td>
+                        <td className="py-2 pr-4">
+                          {r.pulpContainment.containmentPassed ? (
+                            <span className="text-[#00E673]">PASS</span>
+                          ) : (
+                            <span className="text-[#FF3C3C]">
+                              FAIL ({r.pulpContainment.bgLeakPixelCount} px)
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 pr-4">
+                          {r.enamelBoundary.enamelPassed ? (
+                            <span className="text-[#00E673]">PASS</span>
+                          ) : (
+                            <span className="text-[#FF3C3C]">FAIL</span>
+                          )}
+                        </td>
+                        <td className="py-2 pr-4">
+                          {r.pulpFragmentation.fragmentationPassed ? (
+                            <span className="text-[#00E673]">PASS (1 CC)</span>
+                          ) : (
+                            <span className="text-[#FF3C3C]">
+                              FAIL ({r.pulpFragmentation.componentCount} CCs)
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 text-[#9CA3AF]">
+                          [{r.frequency.uniqueValues.join(", ")}]
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
       </main>
     </div>
   );
@@ -570,61 +685,5 @@ function VerdictBadge({ verdict }: { verdict: "PASS" | "WARN" | "FAIL" }) {
       <XCircle className="h-3 w-3" aria-hidden="true" />
       FAIL
     </span>
-  );
-}
-
-function CustomUploadBar({
-  onUpload,
-}: {
-  onUpload: (rawFile: File | null, maskFile: File | null) => Promise<void>;
-}) {
-  const [rawFile, setRawFile] = useState<File | null>(null);
-  const [maskFile, setMaskFile] = useState<File | null>(null);
-
-  return (
-    <section className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h2 className="text-sm font-semibold text-[#F4F4F5]">
-            Test Custom Mask &amp; Raw Slice (Client-Side)
-          </h2>
-          <p className="mt-0.5 text-xs text-[#9CA3AF]">
-            Upload any 0–5 uint8 mask PNG (and optional raw grayscale slice) to run the exact same topological audit in your browser.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-3 font-mono text-xs">
-          <label className="cursor-pointer rounded-lg border border-[#1F2937] bg-[#0B0E11] px-3 py-1.5 text-[#9CA3AF] hover:border-[#22D3EE] hover:text-[#F4F4F5]">
-            <span>{maskFile ? `Mask: ${maskFile.name}` : "1. Select Mask PNG"}</span>
-            <input
-              type="file"
-              accept="image/png,image/*"
-              className="hidden"
-              onChange={(e) => setMaskFile(e.target.files?.[0] ?? null)}
-            />
-          </label>
-
-          <label className="cursor-pointer rounded-lg border border-[#1F2937] bg-[#0B0E11] px-3 py-1.5 text-[#9CA3AF] hover:border-[#22D3EE] hover:text-[#F4F4F5]">
-            <span>{rawFile ? `Raw: ${rawFile.name}` : "2. Optional Raw PNG"}</span>
-            <input
-              type="file"
-              accept="image/png,image/*"
-              className="hidden"
-              onChange={(e) => setRawFile(e.target.files?.[0] ?? null)}
-            />
-          </label>
-
-          <button
-            type="button"
-            disabled={!maskFile}
-            onClick={() => void onUpload(rawFile, maskFile)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[#22D3EE] bg-[#22D3EE]/15 px-3.5 py-1.5 font-semibold text-[#22D3EE] transition-colors hover:bg-[#22D3EE]/25 disabled:opacity-40"
-          >
-            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Audit Uploaded Mask</span>
-          </button>
-        </div>
-      </div>
-    </section>
   );
 }
