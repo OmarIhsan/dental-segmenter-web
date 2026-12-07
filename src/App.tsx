@@ -1,689 +1,683 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import {
-  Activity,
-  AlertTriangle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Download,
-  FileCheck2,
+  Edit3,
   FolderOpen,
-  Layers,
-  Play,
-  SlidersHorizontal,
-  Trash2,
+  Lock,
+  RotateCcw,
+  ShieldCheck,
+  Undo2,
   XCircle,
 } from "lucide-react";
 import {
-  CLASS_NAMES,
-  HEX_COLORS,
-  VALID_CLASSES,
-  auditSlice,
-  decodeBlobToGrayscale,
-  type SliceAuditRecord,
-} from "./lib/auditor";
-import { FourPanelCollage } from "./components/FourPanelCollage";
+  AppMode,
+  CLASS_INFO,
+  CLASS_ORDER,
+  StageStatus,
+  ToolMode,
+  UNDO_DEPTH,
+  applyConstraintsToState,
+  applyThresholdMask,
+  auditClassStructure,
+  compileMulticlassMask,
+  createInitialState,
+  decodeImageFile,
+  exportMaskAsPng,
+  fillHoles,
+  generatePdlBand,
+  getActiveClass,
+  morphClose,
+  type AuditResult,
+  type ClassId,
+  type ImageAnnotationState,
+} from "./lib/segmenterEngine";
+import { AnnotationCanvas } from "./components/AnnotationCanvas";
 
 const SUPPORTED_EXT_RE = /\.(png|tif|tiff|jpg|jpeg|bmp)$/i;
 
-function getStem(filename: string): string {
-  const dot = filename.lastIndexOf(".");
-  return dot >= 0 ? filename.slice(0, dot).toLowerCase() : filename.toLowerCase();
-}
-
-function findCorrespondingImage(
-  maskFilename: string,
-  rawFiles: File[]
-): File | null {
-  if (rawFiles.length === 0) return null;
-  const exact = rawFiles.find(
-    (f) => f.name.toLowerCase() === maskFilename.toLowerCase()
-  );
-  if (exact) return exact;
-
-  const maskStem = getStem(maskFilename);
-  return rawFiles.find((f) => getStem(f.name) === maskStem) ?? null;
-}
-
 export function App() {
-  const [maskFiles, setMaskFiles] = useState<File[]>([]);
-  const [rawFiles, setRawFiles] = useState<File[]>([]);
-  const [records, setRecords] = useState<SliceAuditRecord[]>([]);
-  const [selectedFilename, setSelectedFilename] = useState<string | null>(null);
-  const [isAuditing, setIsAuditing] = useState<boolean>(false);
-  const [progress, setProgress] = useState<number>(0);
-  const [alphaPct, setAlphaPct] = useState<number>(40);
-  const [coronalThreshold, setCoronalThreshold] = useState<number>(0.65);
-  const [foramenTolerance, setForamenTolerance] = useState<number>(0);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [images, setImages] = useState<ImageAnnotationState[]>([]);
+  const [currentIndex, setCurrentIndex] = useState<number>(0);
+  const [appMode, setAppMode] = useState<AppMode>(AppMode.ANNOTATE);
+  const [editLayer, setEditLayer] = useState<ClassId>(1);
+  const [toolMode, setToolMode] = useState<ToolMode>(ToolMode.THRESHOLD);
+  const [brushSize, setBrushSize] = useState<number>(12);
+  const [thresholdVal, setThresholdVal] = useState<number>(160);
+  const [floodTolerance, setFloodTolerance] = useState<number>(15);
+  const [pdlBandWidth, setPdlBandWidth] = useState<number>(3);
+  const [auditResult, setAuditResult] = useState<AuditResult | null>(null);
+  const [renderVersion, setRenderVersion] = useState<number>(0);
+  const [statusBanner, setStatusBanner] = useState<string>(
+    "Load dental CBCT / X-ray PNGs to start the 5-stage Structure-Gated Annotation Pipeline."
+  );
 
-  const handleSelectMasks = (fileList: FileList | null) => {
+  const currentState = images[currentIndex] ?? null;
+  const activeClass = currentState ? getActiveClass(currentState) : null;
+  const targetClass: ClassId | null =
+    appMode === AppMode.EDIT ? editLayer : activeClass;
+
+  const bumpRender = useCallback(() => {
+    setRenderVersion((v) => v + 1);
+  }, []);
+
+  // Auto-select default tool when active class changes in Annotate Mode
+  useEffect(() => {
+    if (appMode === AppMode.ANNOTATE && activeClass) {
+      setToolMode(CLASS_INFO[activeClass].tools[0]);
+    }
+  }, [appMode, activeClass]);
+
+  const handleLoadFiles = async (fileList: FileList | null) => {
     if (!fileList) return;
-    const filtered = Array.from(fileList)
+    const files = Array.from(fileList)
       .filter((f) => SUPPORTED_EXT_RE.test(f.name))
       .sort((a, b) => a.name.localeCompare(b.name));
-    setMaskFiles(filtered);
-    setErrorMsg(
-      filtered.length === 0
-        ? "No supported image files (.png, .tif, .jpg, .bmp) found in selected masks."
-        : null
-    );
-  };
 
-  const handleSelectRawImages = (fileList: FileList | null) => {
-    if (!fileList) return;
-    const filtered = Array.from(fileList)
-      .filter((f) => SUPPORTED_EXT_RE.test(f.name))
-      .sort((a, b) => a.name.localeCompare(b.name));
-    setRawFiles(filtered);
-  };
-
-  const handleRunAudit = async () => {
-    if (maskFiles.length === 0) {
-      setErrorMsg("Select at least one mask file or masks directory (--masks-dir) first.");
+    if (files.length === 0) {
+      setStatusBanner("No supported image files found (.png, .tif, .jpg, .bmp).");
       return;
     }
 
-    setIsAuditing(true);
-    setErrorMsg(null);
-    setProgress(0);
-
-    const results: SliceAuditRecord[] = [];
-    try {
-      for (let i = 0; i < maskFiles.length; i++) {
-        const maskFile = maskFiles[i];
-        const rawFile = findCorrespondingImage(maskFile.name, rawFiles);
-
-        const maskDecoded = await decodeBlobToGrayscale(maskFile);
-        const rawDecoded = rawFile ? await decodeBlobToGrayscale(rawFile) : null;
-
-        const record = auditSlice({
-          filename: maskFile.name,
-          maskArray: maskDecoded.data,
-          width: maskDecoded.width,
-          height: maskDecoded.height,
-          rawGray: rawDecoded ? rawDecoded.data : null,
-          rawWidth: rawDecoded ? rawDecoded.width : null,
-          rawHeight: rawDecoded ? rawDecoded.height : null,
-          coronalRatioThreshold: coronalThreshold,
-          foramenTolerance,
-        });
-
-        results.push(record);
-        setProgress(Math.round(((i + 1) / maskFiles.length) * 100));
-      }
-
-      setRecords(results);
-      if (results.length > 0) {
-        setSelectedFilename(results[0].filename);
-      }
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : "Failed to run dataset audit."
-      );
-    } finally {
-      setIsAuditing(false);
+    const loaded: ImageAnnotationState[] = [];
+    for (const file of files) {
+      const { gray, width, height } = await decodeImageFile(file);
+      loaded.push(createInitialState(file.name, gray, width, height));
     }
+    setImages(loaded);
+    setCurrentIndex(0);
+    setAppMode(AppMode.ANNOTATE);
+    setAuditResult(null);
+    setStatusBanner(`Loaded ${loaded.length} slice(s). Stage 1: Annotate Enamel.`);
+    bumpRender();
   };
 
-  const handleReset = () => {
-    setMaskFiles([]);
-    setRawFiles([]);
-    setRecords([]);
-    setSelectedFilename(null);
-    setProgress(0);
-    setErrorMsg(null);
-  };
-
-  const summary = useMemo(() => {
-    const total = records.length;
-    const passed = records.filter((r) => r.verdict === "PASS").length;
-    const warned = records.filter((r) => r.verdict === "WARN").length;
-    const failed = records.filter((r) => r.verdict === "FAIL").length;
-
-    const totalPixels = records.reduce(
-      (acc, r) => acc + r.frequency.totalPixels,
-      0
-    );
-    const classBreakdown = VALID_CLASSES.map((cid) => {
-      const px = records.reduce(
-        (acc, r) => acc + (r.frequency.classPixelCounts[cid] ?? 0),
-        0
-      );
-      const slicesPresent = records.filter(
-        (r) => (r.frequency.classPixelCounts[cid] ?? 0) > 0
-      ).length;
-      return {
-        cid,
-        name: CLASS_NAMES[cid],
-        hex: HEX_COLORS[cid],
-        pixels: px,
-        pct: totalPixels > 0 ? ((px / totalPixels) * 100).toFixed(2) : "0.00",
-        slicesPresent,
-      };
-    });
-
-    const readiness =
-      total === 0
-        ? "AWAITING INPUT (--masks-dir)"
-        : failed === 0 && warned === 0
-          ? "READY FOR nnU-Net TRAINING"
-          : failed === 0
-            ? "CONDITIONALLY READY (WARNINGS PRESENT)"
-            : "BLOCKED: TOPOLOGY / ENCODING ERRORS DETECTED";
-
-    return { total, passed, warned, failed, classBreakdown, readiness };
-  }, [records]);
-
-  const selectedRecord = useMemo(
-    () =>
-      records.find((r) => r.filename === selectedFilename) ?? records[0] ?? null,
-    [records, selectedFilename]
+  const handlePushUndo = useCallback(
+    (cls: ClassId) => {
+      if (!currentState) return;
+      const stack = currentState.undoStacks[cls];
+      stack.push(currentState.masks[cls].slice());
+      if (stack.length > UNDO_DEPTH) stack.shift();
+    },
+    [currentState]
   );
 
-  const handleExportReport = () => {
-    const payload = {
-      audit_metadata: {
-        timestamp_utc: new Date().toISOString(),
-        tool_version: "1.0.0-nnUNet-MedicalImagingAuditor-Web",
-        total_slices: summary.total,
-        passed_slices: summary.passed,
-        warning_slices: summary.warned,
-        failed_slices: summary.failed,
-        dataset_readiness: summary.readiness,
-      },
-      class_taxonomy: CLASS_NAMES,
-      class_frequency_breakdown: summary.classBreakdown,
-      slice_audit_matrix: records.map((r) => ({
-        filename: r.filename,
-        verdict: r.verdict,
-        shape: [r.height, r.width],
-        dim_aligned: r.dimAligned,
-        unique_values: r.frequency.uniqueValues,
-        class_pixel_counts: r.frequency.classPixelCounts,
-        class_volume_pct: r.frequency.classVolumePct,
-        pulp_containment_passed: r.pulpContainment.containmentPassed,
-        enamel_coronal_passed: r.enamelBoundary.enamelPassed,
-        pulp_fragmentation_passed: r.pulpFragmentation.fragmentationPassed,
-        passed_checks: r.passedChecks,
-        failed_invariants: r.failedInvariants,
-        anomalies: r.anomalies,
-      })),
-    };
+  const handleMaskMutated = useCallback(() => {
+    if (!currentState) return;
+    applyConstraintsToState(currentState);
+    setAuditResult(null);
+    bumpRender();
+  }, [currentState, bumpRender]);
 
-    const blob = new Blob([JSON.stringify(payload, null, 2)], {
-      type: "application/json",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "dataset_audit_report.json";
-    a.click();
-    URL.revokeObjectURL(url);
+  const handleUndo = useCallback(() => {
+    if (!currentState || !targetClass) return;
+    const stack = currentState.undoStacks[targetClass];
+    const prev = stack.pop();
+    if (!prev) {
+      setStatusBanner("Nothing to undo on current layer.");
+      return;
+    }
+    currentState.masks[targetClass] = prev;
+    setAuditResult(null);
+    setStatusBanner(`Undid last action on ${CLASS_INFO[targetClass].name}.`);
+    bumpRender();
+  }, [currentState, targetClass, bumpRender]);
+
+  const handleResetMask = useCallback(() => {
+    if (!currentState || !targetClass) return;
+    handlePushUndo(targetClass);
+    currentState.masks[targetClass].fill(0);
+    setAuditResult(null);
+    setStatusBanner(`Reset ${CLASS_INFO[targetClass].name} mask.`);
+    bumpRender();
+  }, [currentState, targetClass, handlePushUndo, bumpRender]);
+
+  const handleRunAudit = useCallback(() => {
+    if (!currentState || !targetClass) return;
+    applyConstraintsToState(currentState);
+    const res = auditClassStructure(targetClass, currentState);
+    setAuditResult(res);
+    setStatusBanner(res.summary);
+    bumpRender();
+  }, [currentState, targetClass, bumpRender]);
+
+  const handleApproveStage = useCallback(() => {
+    if (!currentState || !activeClass) return;
+    applyConstraintsToState(currentState);
+    const res = auditClassStructure(activeClass, currentState);
+    setAuditResult(res);
+    if (!res.passed) {
+      setStatusBanner(`Cannot approve ${CLASS_INFO[activeClass].name}: ${res.summary}`);
+      bumpRender();
+      return;
+    }
+    currentState.approved[activeClass] = true;
+    currentState.status[activeClass] = StageStatus.APPROVED;
+    const idx = CLASS_ORDER.indexOf(activeClass);
+    if (idx + 1 < CLASS_ORDER.length) {
+      const nextCls = CLASS_ORDER[idx + 1];
+      currentState.status[nextCls] = StageStatus.ACTIVE;
+      setStatusBanner(
+        `Approved ${CLASS_INFO[activeClass].name}. Unlocked Stage ${nextCls}: ${CLASS_INFO[nextCls].name}.`
+      );
+    } else {
+      setStatusBanner("All 5 anatomical stages approved! Ready to export multi-class mask.");
+    }
+    setAuditResult(null);
+    bumpRender();
+  }, [currentState, activeClass, bumpRender]);
+
+  const handleApplyThreshold = (val: number) => {
+    setThresholdVal(val);
+    if (!currentState || !targetClass) return;
+    handlePushUndo(targetClass);
+    currentState.masks[targetClass] = applyThresholdMask(
+      currentState.gray,
+      currentState.width,
+      currentState.height,
+      val
+    );
+    handleMaskMutated();
   };
+
+  const handleMorphCloseFill = () => {
+    if (!currentState || !targetClass) return;
+    handlePushUndo(targetClass);
+    const closed = morphClose(
+      currentState.masks[targetClass],
+      currentState.width,
+      currentState.height,
+      3
+    );
+    currentState.masks[targetClass] = fillHoles(
+      closed,
+      currentState.width,
+      currentState.height
+    );
+    handleMaskMutated();
+    setStatusBanner("Applied Morph Close + Fill Holes.");
+  };
+
+  const handleGeneratePdlBand = () => {
+    if (!currentState) return;
+    handlePushUndo(4);
+    currentState.masks[4] = generatePdlBand(
+      currentState.gray,
+      currentState.masks[1],
+      currentState.masks[2],
+      currentState.width,
+      currentState.height,
+      pdlBandWidth
+    );
+    handleMaskMutated();
+    setStatusBanner(`Generated PDL band (width ${pdlBandWidth} px) around Dentin.`);
+  };
+
+  const handleExportCompiled = () => {
+    if (!currentState) return;
+    applyConstraintsToState(currentState);
+    const compiled = compileMulticlassMask(currentState);
+    const stem = currentState.filename.replace(/\.[^.]+$/, "");
+    exportMaskAsPng(
+      compiled,
+      currentState.width,
+      currentState.height,
+      `${stem}_multiclass.png`
+    );
+    setStatusBanner(`Exported compiled 6-class uint8 PNG: ${stem}_multiclass.png`);
+  };
+
+  // Keyboard shortcuts matching structure_gated_segmenter.py
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement) return;
+      const k = e.key.toLowerCase();
+      if (k === "a") {
+        setCurrentIndex((i) => Math.max(0, i - 1));
+        setAuditResult(null);
+      } else if (k === "d") {
+        setCurrentIndex((i) => Math.min(images.length - 1, i + 1));
+        setAuditResult(null);
+      } else if (k === "v") {
+        handleRunAudit();
+      } else if (k === "s") {
+        handleApproveStage();
+      } else if (k === "z") {
+        handleUndo();
+      } else if (k === "r") {
+        handleResetMask();
+      } else if (k === "f") {
+        setAppMode((m) => {
+          const next = m === AppMode.ANNOTATE ? AppMode.EDIT : AppMode.ANNOTATE;
+          setToolMode(next === AppMode.EDIT ? ToolMode.BRUSH : ToolMode.BRUSH);
+          return next;
+        });
+      } else if (k === "[") {
+        setBrushSize((b) => Math.max(1, b - 2));
+      } else if (k === "]") {
+        setBrushSize((b) => Math.min(40, b + 2));
+      } else if (appMode === AppMode.EDIT) {
+        if (["1", "2", "3", "4", "5"].includes(k)) {
+          setEditLayer(Number(k) as ClassId);
+        } else if (k === "b") {
+          setToolMode(ToolMode.BRUSH);
+        } else if (k === "e") {
+          setToolMode(ToolMode.ERASE);
+        } else if (k === "x") {
+          setToolMode(ToolMode.CUT);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    images.length,
+    appMode,
+    handleRunAudit,
+    handleApproveStage,
+    handleUndo,
+    handleResetMask,
+  ]);
+
+  const availableTools: ToolMode[] =
+    appMode === AppMode.EDIT
+      ? [ToolMode.BRUSH, ToolMode.ERASE, ToolMode.CUT]
+      : targetClass
+        ? CLASS_INFO[targetClass].tools
+        : [];
 
   return (
     <div className="min-h-screen bg-[#0B0E11] text-[#F4F4F5]">
-      {/* Header */}
-      <header className="border-b border-[#1F2937] bg-[#12171D]/80 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4 px-4 py-4 sm:px-6">
+      {/* Top Toolbar */}
+      <header className="border-b border-[#1F2937] bg-[#12171D]">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-3 sm:px-6">
           <div>
-            <div className="inline-flex items-center gap-2 rounded-full border border-[#1F2937] bg-[#0B0E11] px-3 py-0.5 font-mono text-[11px] text-[#22D3EE]">
-              <Activity className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>audit_multiclass_masks.py · React Port</span>
+            <div className="inline-flex items-center gap-2 rounded-full border border-[#1F2937] bg-[#0B0E11] px-2.5 py-0.5 font-mono text-[10px] text-[#22D3EE]">
+              <span>structure_gated_segmenter.py · v2.0 (React Port)</span>
             </div>
-            <h1 className="mt-2 text-xl font-bold tracking-tight text-[#F4F4F5] sm:text-2xl">
-              Dental CBCT Multi-Class Mask Quality Auditor
+            <h1 className="mt-1 text-lg font-bold tracking-tight sm:text-xl">
+              Structure-Gated Dental Annotation Suite
             </h1>
-            <p className="mt-0.5 text-xs text-[#9CA3AF]">
-              Select your masks &amp; raw slice folders to run 6-class topological invariant verification, volume profiling, and 4-panel diagnostic collages in your browser.
-            </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
-            <button
-              type="button"
-              onClick={() => void handleRunAudit()}
-              disabled={isAuditing || maskFiles.length === 0}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#38BDF8] bg-[#38BDF8] px-3.5 py-2 text-xs font-semibold text-[#0B0E11] transition-opacity hover:opacity-90 disabled:opacity-40"
-            >
-              <Play className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>
-                {isAuditing
-                  ? `Auditing (${progress}%)...`
-                  : `Run Audit (${maskFiles.length} masks)`}
-              </span>
-            </button>
+          <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#38BDF8] bg-[#38BDF8] px-3 py-1.5 font-semibold text-[#0B0E11] hover:opacity-90">
+              <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Load Images</span>
+              <input
+                type="file"
+                multiple
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => void handleLoadFiles(e.target.files)}
+              />
+            </label>
 
-            <button
-              type="button"
-              onClick={handleExportReport}
-              disabled={records.length === 0}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1F2937] bg-[#12171D] px-3.5 py-2 text-xs font-medium text-[#F4F4F5] transition-colors hover:border-[#22D3EE] hover:text-[#22D3EE] disabled:opacity-40"
-            >
-              <Download className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Export JSON Report</span>
-            </button>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#1F2937] bg-[#0B0E11] px-3 py-1.5 text-[#F4F4F5] hover:border-[#22D3EE]">
+              <FolderOpen className="h-3.5 w-3.5 text-[#22D3EE]" aria-hidden="true" />
+              <span>Folder</span>
+              <input
+                type="file"
+                multiple
+                {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                className="hidden"
+                onChange={(e) => void handleLoadFiles(e.target.files)}
+              />
+            </label>
 
-            {(maskFiles.length > 0 || records.length > 0) && (
-              <button
-                type="button"
-                onClick={handleReset}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#1F2937] bg-[#12171D] px-3 py-2 text-xs font-medium text-[#9CA3AF] transition-colors hover:border-[#FF3C3C] hover:text-[#FF3C3C]"
-              >
-                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Clear</span>
-              </button>
+            {images.length > 0 && (
+              <div className="flex items-center gap-1 rounded-lg border border-[#1F2937] bg-[#0B0E11] px-2 py-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCurrentIndex((i) => Math.max(0, i - 1));
+                    setAuditResult(null);
+                  }}
+                  disabled={currentIndex === 0}
+                  className="p-0.5 text-[#9CA3AF] hover:text-[#F4F4F5] disabled:opacity-30"
+                  title="Previous (A)"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+                <span className="px-1 text-[11px] text-[#F4F4F5]">
+                  {currentIndex + 1}/{images.length} · {currentState?.filename}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCurrentIndex((i) => Math.min(images.length - 1, i + 1));
+                    setAuditResult(null);
+                  }}
+                  disabled={currentIndex >= images.length - 1}
+                  className="p-0.5 text-[#9CA3AF] hover:text-[#F4F4F5] disabled:opacity-30"
+                  title="Next (D)"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
             )}
+
+            <button
+              type="button"
+              disabled={!currentState}
+              onClick={() => {
+                setAppMode((m) =>
+                  m === AppMode.ANNOTATE ? AppMode.EDIT : AppMode.ANNOTATE
+                );
+                setToolMode(ToolMode.BRUSH);
+              }}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 transition-colors disabled:opacity-40 ${
+                appMode === AppMode.EDIT
+                  ? "border-[#FFCD56] bg-[#FFCD56]/15 text-[#FFCD56]"
+                  : "border-[#1F2937] bg-[#0B0E11] text-[#9CA3AF] hover:text-[#F4F4F5]"
+              }`}
+              title="Toggle Edit Mode (F)"
+            >
+              <Edit3 className="h-3.5 w-3.5" />
+              <span>{appMode === AppMode.EDIT ? "Edit Mode (F)" : "Annotate Mode"}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!currentState}
+              onClick={handleExportCompiled}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[#1F2937] bg-[#0B0E11] px-3 py-1.5 text-[#22D3EE] hover:border-[#22D3EE] disabled:opacity-40"
+            >
+              <Download className="h-3.5 w-3.5" />
+              <span>Compile &amp; Export PNG</span>
+            </button>
           </div>
         </div>
       </header>
 
-      <main className="mx-auto max-w-7xl space-y-6 px-4 py-6 sm:px-6">
-        {errorMsg && (
-          <div className="rounded-lg border border-[#FF3C3C]/50 bg-[#FF3C3C]/10 px-4 py-3 font-mono text-xs text-[#FF9999]">
-            {errorMsg}
-          </div>
-        )}
-
-        {/* Input Directories & Parameters (Mirrors CLI arguments) */}
-        <section className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+      {/* Main Workspace */}
+      <main className="mx-auto grid max-w-7xl gap-4 px-4 py-5 sm:px-6 lg:grid-cols-12">
+        {/* Left Sidebar: 5-Stage Gated Pipeline */}
+        <aside className="space-y-4 lg:col-span-4">
+          <div className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4">
             <h2 className="text-sm font-semibold text-[#F4F4F5]">
-              1. Dataset Inputs &amp; Auditor Parameters
+              {appMode === AppMode.EDIT
+                ? "Edit Mode — Select Layer (1–5)"
+                : "5-Stage Gated Pipeline"}
             </h2>
-            <span className="font-mono text-[11px] text-[#9CA3AF]">
-              100% client-side · files stay in your browser
-            </span>
-          </div>
+            <p className="mt-0.5 text-xs text-[#9CA3AF]">
+              {appMode === AppMode.EDIT
+                ? "Refine any layer post-approval with Brush (B), Eraser (E), or Scissors (X)."
+                : "Stages unlock sequentially after Audit (V) & Approve (S)."}
+            </p>
 
-          <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
-            {/* --masks-dir */}
-            <div className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3.5">
-              <p className="font-mono text-[10px] text-[#22D3EE]">
-                --masks-dir (Required)
-              </p>
-              <p className="mt-1 text-xs text-[#9CA3AF]">
-                {maskFiles.length > 0
-                  ? `${maskFiles.length} mask file(s) selected`
-                  : "Select masks folder or PNG files"}
-              </p>
-              <div className="mt-2.5 flex flex-wrap gap-2 font-mono text-[11px]">
-                <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-[#1F2937] bg-[#12171D] px-2.5 py-1 text-[#F4F4F5] hover:border-[#22D3EE]">
-                  <FolderOpen className="h-3 w-3 text-[#22D3EE]" aria-hidden="true" />
-                  <span>Folder</span>
-                  <input
-                    type="file"
-                    multiple
-                    {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-                    className="hidden"
-                    onChange={(e) => handleSelectMasks(e.target.files)}
-                  />
-                </label>
-                <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-[#1F2937] bg-[#12171D] px-2.5 py-1 text-[#9CA3AF] hover:border-[#22D3EE] hover:text-[#F4F4F5]">
-                  <span>Files</span>
-                  <input
-                    type="file"
-                    multiple
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(e) => handleSelectMasks(e.target.files)}
-                  />
-                </label>
-              </div>
-            </div>
+            <div className="mt-3 space-y-2">
+              {CLASS_ORDER.map((cls) => {
+                const info = CLASS_INFO[cls];
+                const st = currentState?.status[cls] ?? StageStatus.LOCKED;
+                const isSelected =
+                  appMode === AppMode.EDIT
+                    ? editLayer === cls
+                    : st === StageStatus.ACTIVE;
 
-            {/* --images-dir */}
-            <div className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3.5">
-              <p className="font-mono text-[10px] text-[#22D3EE]">
-                --images-dir (Optional)
-              </p>
-              <p className="mt-1 text-xs text-[#9CA3AF]">
-                {rawFiles.length > 0
-                  ? `${rawFiles.length} raw image(s) selected`
-                  : "Select raw slices folder or files"}
-              </p>
-              <div className="mt-2.5 flex flex-wrap gap-2 font-mono text-[11px]">
-                <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-[#1F2937] bg-[#12171D] px-2.5 py-1 text-[#F4F4F5] hover:border-[#22D3EE]">
-                  <FolderOpen className="h-3 w-3 text-[#22D3EE]" aria-hidden="true" />
-                  <span>Folder</span>
-                  <input
-                    type="file"
-                    multiple
-                    {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-                    className="hidden"
-                    onChange={(e) => handleSelectRawImages(e.target.files)}
-                  />
-                </label>
-                <label className="inline-flex cursor-pointer items-center gap-1 rounded border border-[#1F2937] bg-[#12171D] px-2.5 py-1 text-[#9CA3AF] hover:border-[#22D3EE] hover:text-[#F4F4F5]">
-                  <span>Files</span>
-                  <input
-                    type="file"
-                    multiple
-                    accept="image/*"
-                    className="hidden"
-                    onChange={(e) => handleSelectRawImages(e.target.files)}
-                  />
-                </label>
-              </div>
-            </div>
+                let pxCount = 0;
+                if (currentState) {
+                  for (let i = 0; i < currentState.masks[cls].length; i++) {
+                    if (currentState.masks[cls][i] > 0) pxCount++;
+                  }
+                }
 
-            {/* --coronal-ratio */}
-            <div className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3.5">
-              <p className="font-mono text-[10px] text-[#9CA3AF]">
-                --coronal-ratio
-              </p>
-              <p className="mt-1 font-mono text-sm font-semibold text-[#F4F4F5]">
-                {coronalThreshold.toFixed(2)}
-              </p>
-              <input
-                type="range"
-                min={0.5}
-                max={0.85}
-                step={0.05}
-                value={coronalThreshold}
-                onChange={(e) => setCoronalThreshold(Number(e.target.value))}
-                className="mt-2.5 h-1.5 w-full cursor-pointer accent-[#22D3EE]"
-              />
-            </div>
+                return (
+                  <button
+                    key={cls}
+                    type="button"
+                    disabled={appMode === AppMode.ANNOTATE}
+                    onClick={() => {
+                      if (appMode === AppMode.EDIT) setEditLayer(cls);
+                    }}
+                    className={`w-full rounded-lg border p-3 text-left transition-colors ${
+                      isSelected
+                        ? "border-[#22D3EE] bg-[#22D3EE]/10"
+                        : "border-[#1F2937] bg-[#0B0E11]"
+                    } ${appMode === AppMode.EDIT ? "cursor-pointer hover:border-[#22D3EE]/60" : "cursor-default"}`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span
+                          className="h-2.5 w-2.5 rounded-full"
+                          style={{ backgroundColor: info.hexColor }}
+                        />
+                        <span className="text-xs font-semibold text-[#F4F4F5]">
+                          {cls}. {info.name}
+                        </span>
+                      </div>
 
-            {/* --foramen-tolerance */}
-            <div className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3.5">
-              <p className="font-mono text-[10px] text-[#9CA3AF]">
-                --foramen-tolerance (px)
-              </p>
-              <p className="mt-1 font-mono text-sm font-semibold text-[#F4F4F5]">
-                {foramenTolerance} px
-              </p>
-              <input
-                type="range"
-                min={0}
-                max={20}
-                step={1}
-                value={foramenTolerance}
-                onChange={(e) => setForamenTolerance(Number(e.target.value))}
-                className="mt-2.5 h-1.5 w-full cursor-pointer accent-[#22D3EE]"
-              />
+                      <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                        {st === StageStatus.APPROVED && (
+                          <span className="inline-flex items-center gap-1 text-[#00E673]">
+                            <CheckCircle2 className="h-3 w-3" /> APPROVED
+                          </span>
+                        )}
+                        {st === StageStatus.ACTIVE && (
+                          <span className="text-[#22D3EE]">ACTIVE</span>
+                        )}
+                        {st === StageStatus.LOCKED && (
+                          <span className="inline-flex items-center gap-1 text-[#9CA3AF]">
+                            <Lock className="h-3 w-3" /> LOCKED
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-[#9CA3AF]">{info.desc}</p>
+                    <p className="mt-1 font-mono text-[10px] text-[#9CA3AF]">
+                      {pxCount.toLocaleString()} px · {info.folder}/
+                    </p>
+                  </button>
+                );
+              })}
             </div>
           </div>
-        </section>
 
-        {/* Top KPI Bar */}
-        <section className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-          <div className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4">
-            <p className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">
-              Total Slices Audited
-            </p>
-            <p className="mt-1.5 font-mono text-2xl font-bold text-[#F4F4F5]">
-              {summary.total}
-            </p>
-          </div>
-          <div className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4">
-            <p className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">
-              Passed Slices
-            </p>
-            <p className="mt-1.5 font-mono text-2xl font-bold text-[#00E673]">
-              {summary.passed}
-            </p>
-          </div>
-          <div className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4">
-            <p className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">
-              Warnings / Failed
-            </p>
-            <p className="mt-1.5 font-mono text-2xl font-bold text-[#FFCD56]">
-              {summary.warned}{" "}
-              <span className="text-sm text-[#9CA3AF]">/</span>{" "}
-              <span className="text-[#FF3C3C]">{summary.failed}</span>
-            </p>
-          </div>
-          <div className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 lg:col-span-2">
-            <p className="font-mono text-[10px] uppercase tracking-wider text-[#9CA3AF]">
-              Dataset Readiness Verdict
-            </p>
-            <p className="mt-1.5 flex items-center gap-2 font-mono text-sm font-semibold text-[#22D3EE]">
-              <FileCheck2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{summary.readiness}</span>
-            </p>
-          </div>
-        </section>
+          {/* Tool Controls */}
+          <div className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 space-y-3">
+            <h2 className="text-sm font-semibold text-[#F4F4F5]">
+              Active Tools {targetClass ? `(${CLASS_INFO[targetClass].name})` : ""}
+            </h2>
 
-        {/* 6-Class Taxonomy & Volumetric Breakdown */}
-        <section className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Layers className="h-4 w-4 text-[#22D3EE]" aria-hidden="true" />
-              <h2 className="text-sm font-semibold text-[#F4F4F5]">
-                6-Class Anatomical Taxonomy &amp; Frequency Profile
-              </h2>
-            </div>
-            <span className="font-mono text-[11px] text-[#9CA3AF]">
-              Discrete uint8 labels (0..5)
-            </span>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
-            {summary.classBreakdown.map((cls) => (
-              <div
-                key={cls.cid}
-                className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3"
-              >
-                <div className="flex items-center justify-between">
-                  <span
-                    className="h-2.5 w-2.5 rounded-full border border-white/20"
-                    style={{ backgroundColor: cls.hex }}
-                  />
-                  <span className="font-mono text-[10px] text-[#9CA3AF]">
-                    Class {cls.cid}
-                  </span>
-                </div>
-                <p className="mt-1.5 text-xs font-semibold text-[#F4F4F5]">
-                  {cls.name}
-                </p>
-                <p className="mt-0.5 font-mono text-xs text-[#22D3EE]">
-                  {cls.pct}%
-                </p>
-                <p className="font-mono text-[10px] text-[#9CA3AF]">
-                  {cls.pixels.toLocaleString()} px · {cls.slicesPresent}/{summary.total}
-                </p>
-              </div>
-            ))}
-          </div>
-        </section>
-
-        {/* Interactive 4-Panel Diagnostic Collage */}
-        {selectedRecord ? (
-          <section className="space-y-4 rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
-            <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#1F2937] pb-4">
-              <div>
-                <div className="flex items-center gap-2.5">
-                  <h2 className="text-base font-semibold text-[#F4F4F5]">
-                    Slice Audit: {selectedRecord.filename}
-                  </h2>
-                  <VerdictBadge verdict={selectedRecord.verdict} />
-                </div>
-                <p className="mt-1 font-mono text-xs text-[#9CA3AF]">
-                  Resolution: {selectedRecord.width}x{selectedRecord.height} ·
-                  Classes: [{selectedRecord.frequency.uniqueValues.join(", ")}]
-                </p>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <SlidersHorizontal
-                  className="h-3.5 w-3.5 text-[#9CA3AF]"
-                  aria-hidden="true"
-                />
-                <label
-                  htmlFor="alpha-slider"
-                  className="font-mono text-xs text-[#9CA3AF]"
+            <div className="flex flex-wrap gap-1.5 font-mono text-xs">
+              {availableTools.map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setToolMode(t)}
+                  className={`rounded-md border px-2.5 py-1 capitalize transition-colors ${
+                    toolMode === t
+                      ? "border-[#22D3EE] bg-[#22D3EE]/15 text-[#22D3EE]"
+                      : "border-[#1F2937] bg-[#0B0E11] text-[#9CA3AF] hover:text-[#F4F4F5]"
+                  }`}
                 >
-                  Overlay: {alphaPct}%
-                </label>
-                <input
-                  id="alpha-slider"
-                  type="range"
-                  min={10}
-                  max={90}
-                  value={alphaPct}
-                  onChange={(e) => setAlphaPct(Number(e.target.value))}
-                  className="h-1.5 w-24 cursor-pointer accent-[#22D3EE]"
-                />
-              </div>
+                  {t}
+                </button>
+              ))}
             </div>
 
-            <FourPanelCollage record={selectedRecord} alphaPct={alphaPct} />
+            {(toolMode === ToolMode.BRUSH || toolMode === ToolMode.ERASE) && (
+              <div>
+                <div className="flex justify-between font-mono text-[11px] text-[#9CA3AF]">
+                  <span>Brush Radius ([ / ])</span>
+                  <span>{brushSize} px</span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={40}
+                  value={brushSize}
+                  onChange={(e) => setBrushSize(Number(e.target.value))}
+                  className="mt-1 h-1.5 w-full cursor-pointer accent-[#22D3EE]"
+                />
+              </div>
+            )}
 
-            {/* Invariant Details for Selected Slice */}
-            <div className="grid gap-3 pt-1 lg:grid-cols-2">
-              <div className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3.5">
-                <p className="mb-2 font-mono text-[11px] font-semibold text-[#00E673]">
-                  PASSED CHECKS ({selectedRecord.passedChecks.length})
+            {toolMode === ToolMode.THRESHOLD && (
+              <div className="space-y-2">
+                <div className="flex justify-between font-mono text-[11px] text-[#9CA3AF]">
+                  <span>Enamel Intensity Threshold</span>
+                  <span>{thresholdVal}</span>
+                </div>
+                <input
+                  type="range"
+                  min={60}
+                  max={245}
+                  value={thresholdVal}
+                  onChange={(e) => handleApplyThreshold(Number(e.target.value))}
+                  className="h-1.5 w-full cursor-pointer accent-[#22D3EE]"
+                />
+                <button
+                  type="button"
+                  disabled={!currentState}
+                  onClick={handleMorphCloseFill}
+                  className="w-full rounded-md border border-[#1F2937] bg-[#0B0E11] py-1.5 font-mono text-xs text-[#F4F4F5] hover:border-[#22D3EE] disabled:opacity-40"
+                >
+                  Morph Close &amp; Fill Holes
+                </button>
+              </div>
+            )}
+
+            {toolMode === ToolMode.FLOODFILL && (
+              <div>
+                <div className="flex justify-between font-mono text-[11px] text-[#9CA3AF]">
+                  <span>FloodFill Intensity Tolerance</span>
+                  <span>±{floodTolerance}</span>
+                </div>
+                <input
+                  type="range"
+                  min={3}
+                  max={60}
+                  value={floodTolerance}
+                  onChange={(e) => setFloodTolerance(Number(e.target.value))}
+                  className="mt-1 h-1.5 w-full cursor-pointer accent-[#22D3EE]"
+                />
+                <p className="mt-1 font-mono text-[10px] text-[#9CA3AF]">
+                  Click inside Pulp or Bone region on the canvas to flood-fill.
                 </p>
+              </div>
+            )}
+
+            {toolMode === ToolMode.BAND && (
+              <div className="space-y-2">
+                <div className="flex justify-between font-mono text-[11px] text-[#9CA3AF]">
+                  <span>PDL Band Width</span>
+                  <span>{pdlBandWidth} px</span>
+                </div>
+                <input
+                  type="range"
+                  min={1}
+                  max={12}
+                  value={pdlBandWidth}
+                  onChange={(e) => setPdlBandWidth(Number(e.target.value))}
+                  className="h-1.5 w-full cursor-pointer accent-[#22D3EE]"
+                />
+                <button
+                  type="button"
+                  disabled={!currentState}
+                  onClick={handleGeneratePdlBand}
+                  className="w-full rounded-md border border-[#22D3EE] bg-[#22D3EE]/15 py-1.5 font-mono text-xs font-semibold text-[#22D3EE] hover:bg-[#22D3EE]/25 disabled:opacity-40"
+                >
+                  Generate PDL Band Around Dentin
+                </button>
+              </div>
+            )}
+
+            {/* Action Buttons */}
+            <div className="grid grid-cols-2 gap-2 border-t border-[#1F2937] pt-3 font-mono text-xs">
+              <button
+                type="button"
+                disabled={!currentState}
+                onClick={handleUndo}
+                className="inline-flex items-center justify-center gap-1 rounded-md border border-[#1F2937] bg-[#0B0E11] py-1.5 text-[#9CA3AF] hover:text-[#F4F4F5] disabled:opacity-40"
+              >
+                <Undo2 className="h-3.5 w-3.5" /> Undo (Z)
+              </button>
+              <button
+                type="button"
+                disabled={!currentState}
+                onClick={handleResetMask}
+                className="inline-flex items-center justify-center gap-1 rounded-md border border-[#1F2937] bg-[#0B0E11] py-1.5 text-[#9CA3AF] hover:text-[#FF3C3C] disabled:opacity-40"
+              >
+                <RotateCcw className="h-3.5 w-3.5" /> Reset (R)
+              </button>
+              <button
+                type="button"
+                disabled={!currentState || !targetClass}
+                onClick={handleRunAudit}
+                className="inline-flex items-center justify-center gap-1 rounded-md border border-[#22D3EE] bg-[#22D3EE]/10 py-1.5 font-semibold text-[#22D3EE] hover:bg-[#22D3EE]/20 disabled:opacity-40"
+              >
+                <ShieldCheck className="h-3.5 w-3.5" /> Audit (V)
+              </button>
+              <button
+                type="button"
+                disabled={!currentState || !activeClass || appMode === AppMode.EDIT}
+                onClick={handleApproveStage}
+                className="inline-flex items-center justify-center gap-1 rounded-md border border-[#00E673] bg-[#00E673]/15 py-1.5 font-semibold text-[#00E673] hover:bg-[#00E673]/25 disabled:opacity-40"
+              >
+                <CheckCircle2 className="h-3.5 w-3.5" /> Approve (S)
+              </button>
+            </div>
+          </div>
+        </aside>
+
+        {/* Right Canvas & Audit Output */}
+        <section className="space-y-4 lg:col-span-8">
+          <AnnotationCanvas
+            state={currentState}
+            appMode={appMode}
+            editLayer={editLayer}
+            toolMode={toolMode}
+            brushSize={brushSize}
+            floodTolerance={floodTolerance}
+            auditResult={auditResult}
+            renderVersion={renderVersion}
+            onPushUndo={handlePushUndo}
+            onMaskMutated={handleMaskMutated}
+          />
+
+          {/* Status & Audit Panel */}
+          <div className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4">
+            <p className="font-mono text-xs text-[#22D3EE]">{statusBanner}</p>
+
+            {auditResult && (
+              <div className="mt-3 space-y-2 border-t border-[#1F2937] pt-3">
                 <div className="flex flex-wrap gap-1.5">
-                  {selectedRecord.passedChecks.map((chk) => (
+                  {Object.entries(auditResult.checks).map(([k, ok]) => (
                     <span
-                      key={chk}
-                      className="rounded border border-[#00E673]/30 bg-[#00E673]/10 px-2 py-0.5 font-mono text-[10px] text-[#00E673]"
+                      key={k}
+                      className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 font-mono text-[10px] ${
+                        ok
+                          ? "border-[#00E673]/40 bg-[#00E673]/10 text-[#00E673]"
+                          : "border-[#FF3C3C]/40 bg-[#FF3C3C]/10 text-[#FF3C3C]"
+                      }`}
                     >
-                      {chk}
+                      {ok ? (
+                        <CheckCircle2 className="h-3 w-3" />
+                      ) : (
+                        <XCircle className="h-3 w-3" />
+                      )}
+                      {k}
                     </span>
                   ))}
                 </div>
+                <ul className="space-y-1 font-mono text-xs text-[#9CA3AF]">
+                  {auditResult.messages.map((m) => (
+                    <li
+                      key={m}
+                      className={m.startsWith("FAIL") ? "text-[#FF9999]" : ""}
+                    >
+                      • {m}
+                    </li>
+                  ))}
+                </ul>
               </div>
-
-              <div className="rounded-lg border border-[#1F2937] bg-[#0B0E11] p-3.5">
-                <p className="mb-2 font-mono text-[11px] font-semibold text-[#9CA3AF]">
-                  ANOMALIES &amp; INVARIANT DIAGNOSTICS
-                </p>
-                {selectedRecord.anomalies.length === 0 ? (
-                  <p className="font-mono text-xs text-[#00E673]">
-                    0 topological or encoding anomalies detected.
-                  </p>
-                ) : (
-                  <ul className="space-y-1 font-mono text-xs text-[#FF9999]">
-                    {selectedRecord.anomalies.map((anom) => (
-                      <li key={anom}>• {anom}</li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            </div>
-          </section>
-        ) : (
-          <section className="rounded-lg border border-dashed border-[#1F2937] bg-[#12171D]/50 p-10 text-center">
-            <p className="font-mono text-xs text-[#9CA3AF]">
-              No audit results yet. Select your masks folder/files above and click{" "}
-              <span className="text-[#22D3EE]">Run Audit</span>.
-            </p>
-          </section>
-        )}
-
-        {/* Slice Audit Matrix Table */}
-        {records.length > 0 && (
-          <section className="rounded-lg border border-[#1F2937] bg-[#12171D] p-4 sm:p-5">
-            <div className="mb-3 flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-[#F4F4F5]">
-                Slice Audit Matrix ({records.length} Slices)
-              </h2>
-              <span className="font-mono text-[11px] text-[#9CA3AF]">
-                Click any row to inspect its 4-panel collage
-              </span>
-            </div>
-
-            <div className="overflow-x-auto">
-              <table className="w-full text-left font-mono text-xs">
-                <thead>
-                  <tr className="border-b border-[#1F2937] text-[11px] text-[#9CA3AF]">
-                    <th className="py-2 pr-4">Slice</th>
-                    <th className="py-2 pr-4">Verdict</th>
-                    <th className="py-2 pr-4">Dims</th>
-                    <th className="py-2 pr-4">Pulp Containment</th>
-                    <th className="py-2 pr-4">Enamel Boundary</th>
-                    <th className="py-2 pr-4">Single Lumen</th>
-                    <th className="py-2">Classes</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#1F2937]/60">
-                  {records.map((r) => {
-                    const isSelected = r.filename === selectedRecord?.filename;
-                    return (
-                      <tr
-                        key={r.filename}
-                        onClick={() => setSelectedFilename(r.filename)}
-                        className={`cursor-pointer transition-colors ${
-                          isSelected
-                            ? "bg-[#22D3EE]/10"
-                            : "hover:bg-[#1F2937]/40"
-                        }`}
-                      >
-                        <td className="py-2 pr-4 font-semibold text-[#F4F4F5]">
-                          {r.filename}
-                        </td>
-                        <td className="py-2 pr-4">
-                          <VerdictBadge verdict={r.verdict} />
-                        </td>
-                        <td className="py-2 pr-4 text-[#9CA3AF]">
-                          {r.width}x{r.height}
-                        </td>
-                        <td className="py-2 pr-4">
-                          {r.pulpContainment.containmentPassed ? (
-                            <span className="text-[#00E673]">PASS</span>
-                          ) : (
-                            <span className="text-[#FF3C3C]">
-                              FAIL ({r.pulpContainment.bgLeakPixelCount} px)
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2 pr-4">
-                          {r.enamelBoundary.enamelPassed ? (
-                            <span className="text-[#00E673]">PASS</span>
-                          ) : (
-                            <span className="text-[#FF3C3C]">FAIL</span>
-                          )}
-                        </td>
-                        <td className="py-2 pr-4">
-                          {r.pulpFragmentation.fragmentationPassed ? (
-                            <span className="text-[#00E673]">PASS (1 CC)</span>
-                          ) : (
-                            <span className="text-[#FF3C3C]">
-                              FAIL ({r.pulpFragmentation.componentCount} CCs)
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-2 text-[#9CA3AF]">
-                          [{r.frequency.uniqueValues.join(", ")}]
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        )}
+            )}
+          </div>
+        </section>
       </main>
     </div>
-  );
-}
-
-function VerdictBadge({ verdict }: { verdict: "PASS" | "WARN" | "FAIL" }) {
-  if (verdict === "PASS") {
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full border border-[#00E673]/40 bg-[#00E673]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#00E673]">
-        <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-        PASS
-      </span>
-    );
-  }
-  if (verdict === "WARN") {
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full border border-[#FFCD56]/40 bg-[#FFCD56]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#FFCD56]">
-        <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-        WARN
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center gap-1 rounded-full border border-[#FF3C3C]/40 bg-[#FF3C3C]/10 px-2 py-0.5 font-mono text-[10px] font-semibold text-[#FF3C3C]">
-      <XCircle className="h-3 w-3" aria-hidden="true" />
-      FAIL
-    </span>
   );
 }
